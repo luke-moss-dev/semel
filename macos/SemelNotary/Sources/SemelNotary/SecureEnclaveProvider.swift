@@ -234,7 +234,7 @@ final class SecureEnclaveProvider: HardwareKeyProvider, Sendable {
             throw NotaryError(
                 code: .simulatedKeyRejected,
                 message: "failed to provision permanent Secure Enclave root P-256 key (software fallback is prohibited): \(reason)",
-                remediation: "Confirm SemelNotary.app is signed with Contents/embedded.provisioningprofile and keychain-access-groups on a Secure Enclave Mac.",
+                remediation: "Confirm SemelNotary.app is signed with Contents/embedded.provisionprofile and keychain-access-groups on a Secure Enclave Mac.",
                 fallbackAllowed: false
             )
         }

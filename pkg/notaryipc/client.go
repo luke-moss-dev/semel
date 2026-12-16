@@ -48,8 +48,9 @@ func BuildNotaryPeerRequirement(teamID string) (string, error) {
 		return "", fmt.Errorf("invalid or unset Apple Developer Team ID %q", teamID)
 	}
 	return fmt.Sprintf(
-		`anchor apple generic and identifier "%s" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = "%s"`,
+		`anchor apple generic and identifier "%s" and %s and certificate leaf[subject.OU] = "%s"`,
 		NotaryBundleID,
+		peerCertOIDClause,
 		teamID,
 	), nil
 }

@@ -66,6 +66,15 @@ public enum PeerPolicy {
         "com.apple.security.cs.allow-dyld-environment-variables"
     ]
 
+    #if SEMEL_DEV_APPLE_CERT
+    // Local workstation development certificate chain OIDs (Apple WWDR CA + Apple Development).
+    // Excluded from default production builds; Team ID, Hardened Runtime, Library Validation,
+    // and Secure Enclave hardware checks remain strictly enforced.
+    private static let peerCertOIDClause = "certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.12]"
+    #else
+    private static let peerCertOIDClause = "certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13]"
+    #endif
+
     /// Builds the kernel XPC listener peer code-signing requirement for allowed callers
     /// (`dev.semel.cli` or `dev.semel.proxy`) signed by `teamID`. Fails closed if invalid.
     public static func allowedCallerRequirement(teamID: String) throws -> String {
@@ -77,7 +86,7 @@ public enum PeerPolicy {
                 fallbackAllowed: true
             )
         }
-        return #"anchor apple generic and (identifier "\#(NotaryConstants.cliBundleID)" or identifier "\#(NotaryConstants.proxyBundleID)") and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = "\#(teamID)""#
+        return #"anchor apple generic and (identifier "\#(NotaryConstants.cliBundleID)" or identifier "\#(NotaryConstants.proxyBundleID)") and \#(peerCertOIDClause) and certificate leaf[subject.OU] = "\#(teamID)""#
     }
 
     /// Evaluates per-message peer code-signing attributes and returns a `VerifiedCaller` or throws `SEMEL_NOTARY_UNAUTHORIZED_CALLER`.

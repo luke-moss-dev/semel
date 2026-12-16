@@ -1,9 +1,9 @@
-//go:build !darwin || !cgo
+//go:build (!darwin && !linux) || (darwin && !cgo)
 
 package notaryipc
 
-// NewDefaultClient returns an unreachable notary client on non-macOS platforms
-// until the Linux TPM 2.0 AF_UNIX transport is enabled.
+// NewDefaultClient returns an unreachable notary client on platforms without
+// a native hardware notary transport configured.
 func NewDefaultClient() Client {
 	return NewUnreachableClient(
 		"hardware notary transport is not configured on this platform",

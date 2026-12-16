@@ -2,6 +2,7 @@ package notaryipc
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -71,10 +72,17 @@ func TestGoldenFixturesConformance(t *testing.T) {
 			PayloadUTF8     string `json:"payload_utf8"`
 			ExpectedPAEUTF8 string `json:"expected_pae_utf8"`
 		} `json:"dsse_pae_vector"`
-		Requests             map[string]json.RawMessage `json:"requests"`
-		Responses            map[string]json.RawMessage `json:"responses"`
-		DelegationPayload    json.RawMessage            `json:"delegation_payload"`
-		MacOSSEQuotePayload  json.RawMessage            `json:"macos_se_quote_payload"`
+		Requests                      map[string]json.RawMessage `json:"requests"`
+		Responses                     map[string]json.RawMessage `json:"responses"`
+		DelegationPayload             json.RawMessage            `json:"delegation_payload"`
+		MacOSSEQuotePayload           json.RawMessage            `json:"macos_se_quote_payload"`
+		LinuxTPMQualifyingDataVector  struct {
+			NonceB64          string `json:"nonce_b64"`
+			DeviceID          string `json:"device_id"`
+			Purpose           string `json:"purpose"`
+			CISpecHash        string `json:"ci_spec_hash"`
+			ExpectedSHA256Hex string `json:"expected_sha256_hex"`
+		} `json:"linux_tpm_qualifying_data_vector"`
 	}
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatalf("unmarshal golden fixture: %v", err)
@@ -141,6 +149,30 @@ func TestGoldenFixturesConformance(t *testing.T) {
 				t.Fatalf("unexpected GetStatusResult: %+v", st)
 			}
 		}
+		if name == "get_status_linux_ready" {
+			var st GetStatusResult
+			if err := json.Unmarshal(env.Result, &st); err != nil {
+				t.Fatalf("unmarshal Linux GetStatusResult: %v", err)
+			}
+			if st.Platform != "linux" || st.HardwareBackend != BackendLinuxTPM2 || st.SessionState != SessionStateHardwareReady || st.AuthMethod != AuthMethodTPMHardware {
+				t.Fatalf("unexpected Linux GetStatusResult: %+v", st)
+			}
+		}
+	}
+
+	// Verify Linux TPM QualifyingData golden vector.
+	nonceBytes, err := DecodeBase64Strict(fixture.LinuxTPMQualifyingDataVector.NonceB64)
+	if err != nil {
+		t.Fatalf("decode golden qualifying data nonce: %v", err)
+	}
+	qd := LinuxTPMQualifyingData(
+		nonceBytes,
+		fixture.LinuxTPMQualifyingDataVector.DeviceID,
+		fixture.LinuxTPMQualifyingDataVector.Purpose,
+		fixture.LinuxTPMQualifyingDataVector.CISpecHash,
+	)
+	if got := hex.EncodeToString(qd[:]); got != fixture.LinuxTPMQualifyingDataVector.ExpectedSHA256Hex {
+		t.Fatalf("LinuxTPMQualifyingData mismatch:\ngot:  %s\nwant: %s", got, fixture.LinuxTPMQualifyingDataVector.ExpectedSHA256Hex)
 	}
 
 	// Verify AppleSEDelegationPayload and MacOSSEQuotePayload round-trip cleanly.

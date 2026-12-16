@@ -97,6 +97,46 @@
         "request_id": "req_019b1234-5678-7000-8000-000000000005",
         "retryable": true
       }
+    },
+    "get_status_linux_ready": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000007",
+      "ok": true,
+      "result": {
+        "platform": "linux",
+        "hardware_backend": "linux_tpm2",
+        "device_id": "dev_019b1234-5678-7000-8000-000000000030",
+        "key_provisioned": true,
+        "session_state": "hardware_ready",
+        "auth_method": "tpm_hardware",
+        "simulated": false
+      }
+    },
+    "error_tpm_cleared": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000008",
+      "ok": false,
+      "error": {
+        "code": "SEMEL_NOTARY_TPM_CLEARED",
+        "message": "stored TPM 2.0 signing key handle no longer matches persisted device identity",
+        "remediation": "Run `semel identity export --force-reprovision` to mint a replacement TPM 2.0 Device Identity and re-enroll it.",
+        "fallback_allowed": true,
+        "request_id": "req_019b1234-5678-7000-8000-000000000008",
+        "retryable": false
+      }
+    },
+    "error_simulated_key_rejected": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000009",
+      "ok": false,
+      "error": {
+        "code": "SEMEL_NOTARY_SIMULATED_KEY_REJECTED",
+        "message": "simulated or software-backed TPM device rejected in production mode",
+        "remediation": "Run Semel on a workstation equipped with genuine hardware TPM 2.0.",
+        "fallback_allowed": false,
+        "request_id": "req_019b1234-5678-7000-8000-000000000009",
+        "retryable": false
+      }
     }
   },
   "delegation_payload": {
@@ -115,5 +155,12 @@
     "purpose": "tier1b_lease",
     "ci_spec_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "issued_at": "2026-12-16T12:00:05Z"
+  },
+  "linux_tpm_qualifying_data_vector": {
+    "nonce_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+    "device_id": "dev_019b1234-5678-7000-8000-000000000010",
+    "purpose": "tier1b_lease",
+    "ci_spec_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expected_sha256_hex": "f7d95063af9a7deb6fdc668817d52e511ba54df3bc16d0c962bed4355009af58"
   }
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
+	"github.com/luke-moss-dev/semel/internal/cliui"
 	"github.com/luke-moss-dev/semel/pkg/notaryipc"
 	"github.com/luke-moss-dev/semel/pkg/sandbox"
 )
@@ -1083,7 +1084,7 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("container_failure_never_calls_sign_and_linux_run_remains_non_breaking", func(t *testing.T) {
+	t.Run("container_failure_never_calls_sign_and_linux_unreachable_fails_closed", func(t *testing.T) {
 		rtFail := makeRuntime(1)
 		fake := &fakeNotaryClient{
 			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
@@ -1116,7 +1117,7 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 			t.Fatalf("expected SignProofBundle never called on exit 1, got %d", fake.signCalls)
 		}
 
-		// Linux run with unreachable notary remains non-breaking until Linux TPM transport lands.
+		// Linux run with unreachable notary fails closed (exit 2) before starting the container.
 		rtLinux := &stubRuntime{
 			kind:    sandbox.RuntimeLinuxDocker,
 			health:  sandbox.RuntimeHealth{Driver: sandbox.RuntimeLinuxDocker, Running: true},
@@ -1126,9 +1127,454 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 		stderr.Reset()
 		deps.Probe = stubProbe{goos: "linux", goarch: "amd64", bins: map[string]string{"docker": "27.0"}}
 		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtLinux, nil }
-		deps.Notary = notaryipc.NewUnreachableClient("linux notary not installed", "install later")
-		if code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 0 {
-			t.Fatalf("expected Linux run to remain non-breaking (exit 0), got %d (stderr=%s)", code, stderr.String())
+		deps.Notary = notaryipc.NewUnixClient(filepath.Join(t.TempDir(), "missing-notary.sock"))
+		if code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 2 {
+			t.Fatalf("expected Linux run with unreachable notary to exit 2, got %d (stderr=%s)", code, stderr.String())
+		}
+		if rtLinux.called {
+			t.Fatalf("expected container not invoked when Linux notary is unreachable")
+		}
+		var env clierr.Envelope
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeNotaryUnreachable {
+			t.Fatalf("expected %s envelope, got %q (err=%v)", clierr.CodeNotaryUnreachable, stderr.String(), err)
+		}
+		if !strings.Contains(env.Remediation, "semel-notary.service") {
+			t.Fatalf("expected Linux systemd remediation, got %q", env.Remediation)
+		}
+	})
+}
+
+func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
+	pinnedImg := "ghcr.io/acme/go-ci@sha256:" + strings.Repeat("c", 64)
+	specHash := "sha256:" + strings.Repeat("d", 64)
+	treeSHA := "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	deviceID := "dev_019b1234-5678-7000-8000-000000000099"
+
+	linuxProbe := stubProbe{goos: "linux", goarch: "amd64", bins: map[string]string{"docker": "27.0"}}
+	makeLinuxRuntime := func(exitCode int) *stubRuntime {
+		return &stubRuntime{
+			kind:   sandbox.RuntimeLinuxDocker,
+			health: sandbox.RuntimeHealth{Driver: sandbox.RuntimeLinuxDocker, Running: true, Version: "27.0"},
+			execRes: &sandbox.ExecResult{
+				ExitCode:            exitCode,
+				TreeSHA:             treeSHA,
+				HashAlgorithm:       sandbox.HashAlgorithmGitSHA1,
+				SnapshotBytes:       2048,
+				SnapshotFiles:       4,
+				SnapshotDurationMs:  8,
+				ContainerDurationMs: 25,
+				PlatformExecuted:    "linux/amd64",
+				RuntimeDriver:       sandbox.RuntimeLinuxDocker,
+			},
+		}
+	}
+
+	t.Run("identity_export_unlock_lock_and_onboarding_log", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "semel.jsonl")
+		fake := &fakeNotaryClient{
+			exportFn: func(_ context.Context, p notaryipc.ExportIdentityParams) (*notaryipc.ExportIdentityResult, error) {
+				return &notaryipc.ExportIdentityResult{
+					DeviceID:             deviceID,
+					HardwareBackend:      notaryipc.BackendLinuxTPM2,
+					KeyAlgorithm:         notaryipc.KeyAlgorithmES256,
+					RootPublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nSKKEY\n-----END PUBLIC KEY-----\n",
+					KeyFingerprintSHA256: "sha256:" + strings.Repeat("a", 64),
+					ProvisionedAt:        "2026-12-16T12:00:00Z",
+					TPMAttestationKeyPEM: "-----BEGIN PUBLIC KEY-----\nAKKEY\n-----END PUBLIC KEY-----\n",
+					TPMSKCertifyInfoB64:  "AQID",
+					TPMSKCertifySigB64:   "BAUG",
+					TPMEKCertPEM:         "-----BEGIN CERTIFICATE-----\nEKCERT\n-----END CERTIFICATE-----\n",
+					ProvisionDurationMs:  91,
+				}, nil
+			},
+			unlockFn: func(_ context.Context, _ notaryipc.UnlockSessionParams) (*notaryipc.UnlockSessionResult, error) {
+				return &notaryipc.UnlockSessionResult{
+					SessionState:     notaryipc.SessionStateHardwareReady,
+					DeviceID:         deviceID,
+					AuthMethod:       notaryipc.AuthMethodTPMHardware,
+					UnlockDurationMs: 14,
+				}, nil
+			},
+			lockFn: func(_ context.Context) (*notaryipc.LockSessionResult, error) {
+				return &notaryipc.LockSessionResult{Locked: true, RevokedSessionID: ""}, nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          linuxProbe,
+			Snapshotter:    stubSnapshotter{},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeLinuxRuntime(0), nil },
+			Notary:         fake,
+			LockDir:        t.TempDir(),
+			LogPath:        logPath,
+		}
+
+		// identity export --format json forwards Linux TPM fields and logs provision_duration_ms.
+		if code := Execute(context.Background(), []string{"identity", "export", "--format", "json"}, deps); code != 0 {
+			t.Fatalf("identity export failed: code=%d stderr=%s", code, stderr.String())
+		}
+		var exported map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &exported); err != nil {
+			t.Fatalf("unmarshal identity export: %v", err)
+		}
+		if exported["hardware_backend"] != notaryipc.BackendLinuxTPM2 ||
+			exported["tpm_attestation_key_pem"] == nil ||
+			exported["tpm_sk_certify_info_b64"] != "AQID" ||
+			exported["tpm_ek_cert_pem"] == nil {
+			t.Fatalf("missing Linux TPM fields in identity export: %v", exported)
+		}
+
+		// unlock returns hardware_ready + tpm_hardware and logs unlock_duration_ms.
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{"--json", "unlock"}, deps); code != 0 {
+			t.Fatalf("unlock failed: code=%d stderr=%s", code, stderr.String())
+		}
+		var unlocked map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &unlocked); err != nil {
+			t.Fatalf("unmarshal unlock: %v", err)
+		}
+		if unlocked["session_state"] != notaryipc.SessionStateHardwareReady || unlocked["auth_method"] != notaryipc.AuthMethodTPMHardware {
+			t.Fatalf("unexpected Linux unlock output: %v", unlocked)
+		}
+
+		// lock is an idempotent no-op returning exit 0.
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{"--json", "lock"}, deps); code != 0 {
+			t.Fatalf("lock failed: code=%d stderr=%s", code, stderr.String())
+		}
+
+		// Verify local onboarding log exists with mode 0600 and records provision_duration_ms,
+		// unlock_duration_ms, and hardware_backend on unlock.
+		logInfo, err := os.Lstat(logPath)
+		if err != nil || logInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected semel.jsonl mode 0600, got info=%v err=%v", logInfo, err)
+		}
+		logRaw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read onboarding log: %v", err)
+		}
+		logStr := string(logRaw)
+		if !strings.Contains(logStr, `"provision_duration_ms":91`) ||
+			!strings.Contains(logStr, `"unlock_duration_ms":14`) ||
+			!strings.Contains(logStr, `"hardware_backend":"linux_tpm2"`) {
+			t.Fatalf("expected onboarding durations and hardware_backend in semel.jsonl, got:\n%s", logStr)
+		}
+	})
+
+	t.Run("identity_export_clear_tpm_then_force_reprovision", func(t *testing.T) {
+		var sawForce bool
+		fake := &fakeNotaryClient{
+			exportFn: func(_ context.Context, p notaryipc.ExportIdentityParams) (*notaryipc.ExportIdentityResult, error) {
+				if !p.ForceReprovision {
+					return nil, &notaryipc.RPCError{
+						Code:            notaryipc.CodeTPMCleared,
+						Message:         "TPM key handle invalidated by Clear-TPM",
+						FallbackAllowed: true,
+					}
+				}
+				sawForce = true
+				return &notaryipc.ExportIdentityResult{
+					DeviceID:             deviceID,
+					HardwareBackend:      notaryipc.BackendLinuxTPM2,
+					KeyAlgorithm:         notaryipc.KeyAlgorithmES256,
+					RootPublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nNEWSK\n-----END PUBLIC KEY-----\n",
+					KeyFingerprintSHA256: "sha256:" + strings.Repeat("f", 64),
+					ProvisionedAt:        "2026-12-16T12:10:00Z",
+					ProvisionDurationMs:  55,
+				}, nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          linuxProbe,
+			Snapshotter:    stubSnapshotter{},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeLinuxRuntime(0), nil },
+			Notary:         fake,
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+
+		// Plain identity export exits 2 with SEMEL_NOTARY_TPM_CLEARED and --force-reprovision hint.
+		if code := Execute(context.Background(), []string{"identity", "export"}, deps); code != 2 {
+			t.Fatalf("expected exit 2 after Clear-TPM, got %d (stderr=%s)", code, stderr.String())
+		}
+		var env clierr.Envelope
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeNotaryTPMCleared {
+			t.Fatalf("expected %s envelope, got %q (err=%v)", clierr.CodeNotaryTPMCleared, stderr.String(), err)
+		}
+		if !strings.Contains(env.Remediation, "--force-reprovision") {
+			t.Fatalf("expected --force-reprovision remediation, got %q", env.Remediation)
+		}
+
+		// Explicit --force-reprovision succeeds with exit 0.
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{"identity", "export", "--force-reprovision"}, deps); code != 0 {
+			t.Fatalf("expected --force-reprovision to exit 0, got %d (stderr=%s)", code, stderr.String())
+		}
+		if !sawForce {
+			t.Fatalf("expected ForceReprovision=true forwarded to notary client")
+		}
+	})
+
+	t.Run("status_displays_tpm_cleared_and_tpm_lockout_with_exit_0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			state     string
+			wantCode  string
+			wantRemSub string
+		}{
+			{"tpm_cleared", notaryipc.SessionStateTPMCleared, clierr.CodeNotaryTPMCleared, "--force-reprovision"},
+			{"tpm_lockout", notaryipc.SessionStateTPMLockout, clierr.CodeNotaryAuthLockout, "TPM_RC_LOCKOUT"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := &fakeNotaryClient{
+					statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+						return &notaryipc.GetStatusResult{
+							Platform:        "linux",
+							HardwareBackend: notaryipc.BackendLinuxTPM2,
+							DeviceID:        deviceID,
+							KeyProvisioned:  false,
+							SessionState:    tc.state,
+							AuthMethod:      notaryipc.AuthMethodNone,
+						}, nil
+					},
+				}
+				var stdout, stderr bytes.Buffer
+				deps := Deps{
+					Stdout:         &stdout,
+					Stderr:         &stderr,
+					ForceTTYStdout: boolRef(false),
+					ForceTTYStderr: boolRef(false),
+					Getenv:         func(string) string { return "" },
+					Probe:          linuxProbe,
+					Snapshotter:    stubSnapshotter{},
+					NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeLinuxRuntime(0), nil },
+					Notary:         fake,
+					LockDir:        t.TempDir(),
+					LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+				}
+				if code := Execute(context.Background(), []string{"--json", "status"}, deps); code != 0 {
+					t.Fatalf("status must exit 0 even when notary is %s, got %d (stderr=%s)", tc.state, code, stderr.String())
+				}
+				var st cliui.StatusInfo
+				if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &st); err != nil {
+					t.Fatalf("unmarshal status JSON: %v", err)
+				}
+				if st.NotaryState != tc.state || st.NotaryErrorCode != tc.wantCode || !strings.Contains(st.NotaryRemediation, tc.wantRemSub) {
+					t.Fatalf("unexpected status for %s: %+v", tc.state, st)
+				}
+			})
+		}
+	})
+
+	t.Run("linux_run_auto_provisions_seals_and_blocks_faults", func(t *testing.T) {
+		// Passing run on unprovisioned Linux TPM calls UnlockSession then SignProofBundle and exits 0.
+		rtPass := makeLinuxRuntime(0)
+		fake := &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				return &notaryipc.GetStatusResult{
+					Platform:        "linux",
+					HardwareBackend: notaryipc.BackendLinuxTPM2,
+					SessionState:    notaryipc.SessionStateUnprovisioned,
+				}, nil
+			},
+			unlockFn: func(_ context.Context, _ notaryipc.UnlockSessionParams) (*notaryipc.UnlockSessionResult, error) {
+				return &notaryipc.UnlockSessionResult{
+					SessionState:     notaryipc.SessionStateHardwareReady,
+					DeviceID:         deviceID,
+					AuthMethod:       notaryipc.AuthMethodTPMHardware,
+					UnlockDurationMs: 22,
+				}, nil
+			},
+			signFn: func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+				if p.StatementInput.RuntimeDriver != "linux-docker" || p.StatementInput.ExitCode != 0 {
+					t.Fatalf("unexpected sign params: %+v", p.StatementInput)
+				}
+				return &notaryipc.SignProofBundleResult{SigningDurationMs: 9, SessionReused: false}, nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          linuxProbe,
+			Snapshotter:    stubSnapshotter{},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtPass, nil },
+			Notary:         fake,
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+
+		if code := Execute(context.Background(), []string{"--json", "run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 0 {
+			t.Fatalf("expected Linux passing run to exit 0, got %d (stderr=%s)", code, stderr.String())
+		}
+		if fake.unlockCalls != 1 || fake.signCalls != 1 {
+			t.Fatalf("expected 1 unlock and 1 sign call, got unlock=%d sign=%d", fake.unlockCalls, fake.signCalls)
+		}
+
+		// Failing container command returns exit 1 and never calls SignProofBundle.
+		rtFail := makeLinuxRuntime(1)
+		fakeFail := &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				return &notaryipc.GetStatusResult{
+					Platform:        "linux",
+					HardwareBackend: notaryipc.BackendLinuxTPM2,
+					DeviceID:        deviceID,
+					KeyProvisioned:  true,
+					SessionState:    notaryipc.SessionStateHardwareReady,
+					AuthMethod:      notaryipc.AuthMethodTPMHardware,
+				}, nil
+			},
+			signFn: func(_ context.Context, _ notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+				return nil, errors.New("SignProofBundle must not be called on container exit 1")
+			},
+		}
+		stdout.Reset()
+		stderr.Reset()
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtFail, nil }
+		deps.Notary = fakeFail
+		if code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "false"}, deps); code != 1 {
+			t.Fatalf("expected exit 1 on Linux container failure, got %d", code)
+		}
+		if fakeFail.signCalls != 0 {
+			t.Fatalf("expected zero SignProofBundle calls on container failure")
+		}
+
+		// Clear-TPM, TPM lockout, missing TPM, and simulated-key rejection abort before container start with exit 2.
+		for _, tc := range []struct {
+			name         string
+			statusFn     func(context.Context) (*notaryipc.GetStatusResult, error)
+			wantCode     string
+			wantFallback bool
+		}{
+			{
+				name: "tpm_cleared",
+				statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+					return &notaryipc.GetStatusResult{
+						Platform:        "linux",
+						HardwareBackend: notaryipc.BackendLinuxTPM2,
+						DeviceID:        deviceID,
+						SessionState:    notaryipc.SessionStateTPMCleared,
+					}, nil
+				},
+				wantCode:     clierr.CodeNotaryTPMCleared,
+				wantFallback: true,
+			},
+			{
+				name: "tpm_lockout",
+				statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+					return &notaryipc.GetStatusResult{
+						Platform:        "linux",
+						HardwareBackend: notaryipc.BackendLinuxTPM2,
+						DeviceID:        deviceID,
+						SessionState:    notaryipc.SessionStateTPMLockout,
+					}, nil
+				},
+				wantCode:     clierr.CodeNotaryAuthLockout,
+				wantFallback: true,
+			},
+			{
+				name: "tpm_missing",
+				statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+					return nil, &notaryipc.RPCError{
+						Code:            notaryipc.CodeTPMMissing,
+						Message:         "/dev/tpmrm0 absent",
+						FallbackAllowed: true,
+					}
+				},
+				wantCode:     clierr.CodeNotaryTPMMissing,
+				wantFallback: true,
+			},
+			{
+				name: "simulated_key_rejected",
+				statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+					return nil, &notaryipc.RPCError{
+						Code:            notaryipc.CodeSimulatedKeyRejected,
+						Message:         "simulated TPM rejected in production mode",
+						FallbackAllowed: false,
+					}
+				},
+				wantCode:     clierr.CodeNotarySimulatedKeyRejected,
+				wantFallback: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rtBlocked := makeLinuxRuntime(0)
+				stdout.Reset()
+				stderr.Reset()
+				deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtBlocked, nil }
+				deps.Notary = &fakeNotaryClient{statusFn: tc.statusFn}
+				if code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 2 {
+					t.Fatalf("expected exit 2 for %s, got %d (stderr=%s)", tc.name, code, stderr.String())
+				}
+				if rtBlocked.called {
+					t.Fatalf("expected container never invoked on %s", tc.name)
+				}
+				var env clierr.Envelope
+				if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != tc.wantCode || env.FallbackAllowed != tc.wantFallback {
+					t.Fatalf("unexpected error envelope for %s: %q (err=%v)", tc.name, stderr.String(), err)
+				}
+			})
+		}
+	})
+
+	t.Run("status_shows_notary_even_when_runtime_unavailable", func(t *testing.T) {
+		noRuntimeProbe := stubProbe{goos: "linux", goarch: "amd64", bins: map[string]string{}}
+		fake := &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				return &notaryipc.GetStatusResult{
+					Platform:        "linux",
+					HardwareBackend: notaryipc.BackendLinuxTPM2,
+					DeviceID:        deviceID,
+					KeyProvisioned:  true,
+					SessionState:    notaryipc.SessionStateHardwareReady,
+					AuthMethod:      notaryipc.AuthMethodTPMHardware,
+					Simulated:       true,
+				}, nil
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          noRuntimeProbe,
+			Snapshotter:    stubSnapshotter{},
+			Notary:         fake,
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+		if code := Execute(context.Background(), []string{"--json", "status"}, deps); code != 0 {
+			t.Fatalf("expected status exit 0 even when container runtime is missing, got %d (stderr=%s)", code, stderr.String())
+		}
+		var st cliui.StatusInfo
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &st); err != nil {
+			t.Fatalf("unmarshal status JSON: %v", err)
+		}
+		if st.Runtime != "unavailable" || st.RuntimeRunning || st.RuntimeErrorCode != clierr.CodeRuntimeUnavailable ||
+			st.NotaryState != notaryipc.SessionStateHardwareReady || !st.Simulated {
+			t.Fatalf("unexpected status payload without runtime: %+v", st)
 		}
 	})
 }

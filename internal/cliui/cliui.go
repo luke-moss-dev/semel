@@ -371,6 +371,7 @@ type StatusInfo struct {
 	Runtime           string `json:"runtime"`
 	RuntimeRunning    bool   `json:"runtime_running"`
 	RuntimeVersion    string `json:"runtime_version,omitempty"`
+	RuntimeErrorCode  string `json:"runtime_error_code,omitempty"`
 	PlatformDefault   string `json:"platform_default"`
 	RosettaAvailable  bool   `json:"rosetta_available"`
 	RuntimeStartHint  string `json:"runtime_start_hint,omitempty"`
@@ -385,6 +386,7 @@ type StatusInfo struct {
 	SessionID         string `json:"session_id,omitempty"`
 	SessionExpiresAt  string `json:"session_expires_at,omitempty"`
 	AuthMethod        string `json:"auth_method,omitempty"`
+	Simulated         bool   `json:"simulated,omitempty"`
 }
 
 // RenderStatus writes the workstation readiness view in JSON or styled terminal format.
@@ -396,7 +398,11 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	c := u.ColorStdout
 	rtBadge := style(c, ansiBold+ansiMint, "RUNNING")
 	if !st.RuntimeRunning {
-		rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
+		if st.Runtime == "unavailable" {
+			rtBadge = style(c, ansiBold+ansiRed, "UNAVAILABLE")
+		} else {
+			rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
+		}
 	}
 
 	notarySeq := ansiAmber + ansiBold
@@ -422,7 +428,8 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	}
 	fmt.Fprintln(u.Stdout)
 	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Platform"), style(c, ansiCyan, st.PlatformDefault))
-	if st.RosettaAvailable || st.PlatformDefault == "linux/arm64" {
+	isMacRuntime := st.Runtime == "apple-container" || st.Runtime == "colima" || st.HardwareBackend == "apple_secure_enclave"
+	if st.RosettaAvailable || (isMacRuntime && st.PlatformDefault == "linux/arm64") {
 		rosettaText := style(c, ansiSlate, "unavailable")
 		if st.RosettaAvailable {
 			rosettaText = style(c, ansiMint, "available (linux/amd64)")
@@ -442,6 +449,9 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	)
 	if st.HardwareBackend != "" {
 		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Backend"), style(c, ansiWhite, st.HardwareBackend))
+	}
+	if st.Simulated {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Simulated"), style(c, ansiAmber+ansiBold, "true (CI test emulator only)"))
 	}
 	if st.DeviceID != "" {
 		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Device ID"), style(c, ansiCyan, st.DeviceID))
@@ -545,6 +555,10 @@ type IdentityExportInfo struct {
 	RootPublicKeyPEM     string `json:"root_public_key_pem"`
 	KeyFingerprintSHA256 string `json:"key_fingerprint_sha256"`
 	ProvisionedAt        string `json:"provisioned_at"`
+	TPMAttestationKeyPEM string `json:"tpm_attestation_key_pem,omitempty"`
+	TPMSKCertifyInfoB64  string `json:"tpm_sk_certify_info_b64,omitempty"`
+	TPMSKCertifySigB64   string `json:"tpm_sk_certify_sig_b64,omitempty"`
+	TPMEKCertPEM         string `json:"tpm_ek_cert_pem,omitempty"`
 	ProvisionDurationMs  int64  `json:"provision_duration_ms"`
 }
 
@@ -568,8 +582,21 @@ func (u *UI) RenderIdentityExport(info IdentityExportInfo, format string) error 
 	fmt.Fprintf(u.Stdout, "  %s %s (%s)\n", label("Backend"), style(c, ansiWhite, info.HardwareBackend), info.KeyAlgorithm)
 	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Fingerprint"), style(c, ansiMint, info.KeyFingerprintSHA256))
 	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Provisioned"), style(c, ansiWhite, info.ProvisionedAt))
+	if info.TPMSKCertifyInfoB64 != "" && info.TPMSKCertifySigB64 != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("SK Certify"), style(c, ansiMint, "present (TPM2_Certify under AK)"))
+	}
 	fmt.Fprintln(u.Stdout)
 	fmt.Fprint(u.Stdout, strings.TrimRight(info.RootPublicKeyPEM, "\n")+"\n")
+	if info.TPMAttestationKeyPEM != "" {
+		fmt.Fprintln(u.Stdout)
+		fmt.Fprintf(u.Stdout, "%s\n", style(c, ansiSlate, "Attestation Key (AK):"))
+		fmt.Fprint(u.Stdout, strings.TrimRight(info.TPMAttestationKeyPEM, "\n")+"\n")
+	}
+	if info.TPMEKCertPEM != "" {
+		fmt.Fprintln(u.Stdout)
+		fmt.Fprintf(u.Stdout, "%s\n", style(c, ansiSlate, "Endorsement Key Certificate (EK):"))
+		fmt.Fprint(u.Stdout, strings.TrimRight(info.TPMEKCertPEM, "\n")+"\n")
+	}
 	fmt.Fprintln(u.Stdout)
 	return nil
 }

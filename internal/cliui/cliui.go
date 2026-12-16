@@ -252,8 +252,17 @@ type RunSummary struct {
 	RuntimeProbeMs  int64  `json:"runtime_probe_ms"`
 	SnapshotMs      int64  `json:"snapshot_ms"`
 	ContainerMs     int64  `json:"container_ms"`
+	SignMs          int64  `json:"sign_ms,omitempty"`
+	SessionReused   bool   `json:"session_reused,omitempty"`
+	DeviceID        string `json:"device_id,omitempty"`
 	DiagnosticHint  string `json:"diagnostic_hint,omitempty"`
 	FallbackNotice  string `json:"fallback_notice,omitempty"`
+}
+
+func writeJSONLine(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
 }
 
 // RenderRunSummary outputs a structured JSON summary in --json mode, or a scannable
@@ -261,12 +270,7 @@ type RunSummary struct {
 // container stdout/stderr remain clean and untouched.
 func (u *UI) RenderRunSummary(s RunSummary) error {
 	if u.JSONMode {
-		raw, err := json.Marshal(s)
-		if err != nil {
-			return err
-		}
-		_, err = u.Stdout.Write(append(raw, '\n'))
-		return err
+		return writeJSONLine(u.Stdout, s)
 	}
 	if !u.IsTTYStderr {
 		return nil
@@ -283,6 +287,18 @@ func (u *UI) RenderRunSummary(s RunSummary) error {
 		borderSeq = ansiRed
 	}
 
+	timingsLine := fmt.Sprintf("%s probe %dms · snapshot %dms · container %dms",
+		style(c, ansiSlate, "timings "),
+		s.RuntimeProbeMs,
+		s.SnapshotMs,
+		s.ContainerMs,
+	)
+	if s.SignMs > 0 || s.SessionReused || s.DeviceID != "" {
+		timingsLine += fmt.Sprintf(" · sign %dms", s.SignMs)
+		if s.SessionReused {
+			timingsLine += " " + style(c, ansiMint, "(session reused)")
+		}
+	}
 	rows := []string{
 		fmt.Sprintf("%s %s  %s",
 			style(c, ansiSlate, "tree_sha"),
@@ -297,12 +313,7 @@ func (u *UI) RenderRunSummary(s RunSummary) error {
 			style(c, ansiViolet, s.Runtime),
 			s.Platform,
 		),
-		fmt.Sprintf("%s probe %dms · snapshot %dms · container %dms",
-			style(c, ansiSlate, "timings "),
-			s.RuntimeProbeMs,
-			s.SnapshotMs,
-			s.ContainerMs,
-		),
+		timingsLine,
 	}
 	fmt.Fprintln(u.Stderr)
 	renderBox(u.Stderr, c, borderSeq, badge, rows)
@@ -357,32 +368,43 @@ func (u *UI) RenderError(err *clierr.Error) error {
 
 // StatusInfo represents runtime and notary readiness for `semel status`.
 type StatusInfo struct {
-	Runtime          string `json:"runtime"`
-	RuntimeRunning   bool   `json:"runtime_running"`
-	RuntimeVersion   string `json:"runtime_version,omitempty"`
-	PlatformDefault  string `json:"platform_default"`
-	RosettaAvailable bool   `json:"rosetta_available"`
-	RuntimeStartHint string `json:"runtime_start_hint,omitempty"`
-	FallbackNotice   string `json:"fallback_notice,omitempty"`
-	NotaryState      string `json:"notary_state"`
-	NotaryDetail     string `json:"notary_detail"`
+	Runtime           string `json:"runtime"`
+	RuntimeRunning    bool   `json:"runtime_running"`
+	RuntimeVersion    string `json:"runtime_version,omitempty"`
+	PlatformDefault   string `json:"platform_default"`
+	RosettaAvailable  bool   `json:"rosetta_available"`
+	RuntimeStartHint  string `json:"runtime_start_hint,omitempty"`
+	FallbackNotice    string `json:"fallback_notice,omitempty"`
+	NotaryState       string `json:"notary_state"`
+	NotaryDetail      string `json:"notary_detail"`
+	NotaryErrorCode   string `json:"notary_error_code,omitempty"`
+	NotaryRemediation string `json:"notary_remediation,omitempty"`
+	HardwareBackend   string `json:"hardware_backend,omitempty"`
+	DeviceID          string `json:"device_id,omitempty"`
+	KeyProvisioned    *bool  `json:"key_provisioned,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	SessionExpiresAt  string `json:"session_expires_at,omitempty"`
+	AuthMethod        string `json:"auth_method,omitempty"`
 }
 
 // RenderStatus writes the workstation readiness view in JSON or styled terminal format.
 func (u *UI) RenderStatus(st StatusInfo) error {
 	if u.JSONMode {
-		raw, err := json.Marshal(st)
-		if err != nil {
-			return err
-		}
-		_, err = u.Stdout.Write(append(raw, '\n'))
-		return err
+		return writeJSONLine(u.Stdout, st)
 	}
 
 	c := u.ColorStdout
 	rtBadge := style(c, ansiBold+ansiMint, "RUNNING")
 	if !st.RuntimeRunning {
 		rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
+	}
+
+	notarySeq := ansiAmber + ansiBold
+	switch strings.ToLower(st.NotaryState) {
+	case "active", "hardware_ready":
+		notarySeq = ansiMint + ansiBold
+	case "unreachable", "error", "tpm_cleared", "tpm_lockout":
+		notarySeq = ansiRed + ansiBold
 	}
 
 	fmt.Fprintln(u.Stdout)
@@ -415,9 +437,139 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	}
 	fmt.Fprintf(u.Stdout, "  %s %s  %s\n",
 		label("Hardware Notary"),
-		style(c, ansiAmber+ansiBold, st.NotaryState),
+		style(c, notarySeq, st.NotaryState),
 		style(c, ansiSlate, st.NotaryDetail),
 	)
+	if st.HardwareBackend != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Backend"), style(c, ansiWhite, st.HardwareBackend))
+	}
+	if st.DeviceID != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Device ID"), style(c, ansiCyan, st.DeviceID))
+	}
+	if st.SessionID != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Session ID"), style(c, ansiWhite, st.SessionID))
+	}
+	if st.AuthMethod != "" && st.AuthMethod != "none" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Auth method"), style(c, ansiMint, st.AuthMethod))
+	}
+	if st.SessionExpiresAt != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Session expires"), style(c, ansiWhite, st.SessionExpiresAt))
+	}
+	if st.NotaryErrorCode != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Notary code"), style(c, ansiRed, st.NotaryErrorCode))
+	}
+	if st.NotaryRemediation != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Remediation"), style(c, ansiAmber, st.NotaryRemediation))
+	}
+	fmt.Fprintln(u.Stdout)
+	return nil
+}
+
+// UnlockInfo carries the unlocked delegated hardware session summary for `semel unlock`.
+type UnlockInfo struct {
+	SessionState     string `json:"session_state"`
+	SessionID        string `json:"session_id,omitempty"`
+	DeviceID         string `json:"device_id"`
+	IssuedAt         string `json:"issued_at,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+	AuthMethod       string `json:"auth_method"`
+	UnlockDurationMs int64  `json:"unlock_duration_ms"`
+}
+
+// RenderUnlock renders the `semel unlock` result in JSON or styled terminal format.
+func (u *UI) RenderUnlock(info UnlockInfo) error {
+	if u.JSONMode {
+		return writeJSONLine(u.Stdout, info)
+	}
+
+	c := u.ColorStdout
+	label := func(name string) string {
+		return style(c, ansiSlate, fmt.Sprintf("%-14s", name))
+	}
+	fmt.Fprintln(u.Stdout)
+	fmt.Fprintf(u.Stdout, "%s %s  %s\n",
+		style(c, ansiBold+ansiCyan, "SEMEL"),
+		style(c, ansiSlate, "hardware session"),
+		style(c, ansiBold+ansiMint, strings.ToUpper(info.SessionState)),
+	)
+	fmt.Fprintln(u.Stdout, style(c, ansiBorder, "────────────────────────────────────────────────────"))
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Device ID"), style(c, ansiCyan, info.DeviceID))
+	if info.SessionID != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Session ID"), style(c, ansiWhite, info.SessionID))
+	}
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Auth method"), style(c, ansiMint, info.AuthMethod))
+	if info.ExpiresAt != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Expires at"), style(c, ansiWhite, info.ExpiresAt))
+	}
+	fmt.Fprintf(u.Stdout, "  %s %dms\n", label("Duration"), info.UnlockDurationMs)
+	fmt.Fprintln(u.Stdout)
+	return nil
+}
+
+// LockInfo carries the session revocation result for `semel lock`.
+type LockInfo struct {
+	Locked           bool   `json:"locked"`
+	RevokedSessionID string `json:"revoked_session_id"`
+}
+
+// RenderLock renders the `semel lock` result in JSON or styled terminal format.
+func (u *UI) RenderLock(info LockInfo) error {
+	if u.JSONMode {
+		return writeJSONLine(u.Stdout, info)
+	}
+
+	c := u.ColorStdout
+	fmt.Fprintln(u.Stdout)
+	if info.RevokedSessionID != "" {
+		fmt.Fprintf(u.Stdout, "%s %s %s\n",
+			style(c, ansiBold+ansiCyan, "SEMEL"),
+			style(c, ansiBold+ansiAmber, "LOCKED"),
+			style(c, ansiSlate, fmt.Sprintf("revoked session %s", info.RevokedSessionID)),
+		)
+	} else {
+		fmt.Fprintf(u.Stdout, "%s %s %s\n",
+			style(c, ansiBold+ansiCyan, "SEMEL"),
+			style(c, ansiBold+ansiAmber, "LOCKED"),
+			style(c, ansiSlate, "no active hardware session to revoke"),
+		)
+	}
+	fmt.Fprintln(u.Stdout)
+	return nil
+}
+
+// IdentityExportInfo carries exported hardware identity public key material.
+type IdentityExportInfo struct {
+	DeviceID             string `json:"device_id"`
+	HardwareBackend      string `json:"hardware_backend"`
+	KeyAlgorithm         string `json:"key_algorithm"`
+	RootPublicKeyPEM     string `json:"root_public_key_pem"`
+	KeyFingerprintSHA256 string `json:"key_fingerprint_sha256"`
+	ProvisionedAt        string `json:"provisioned_at"`
+	ProvisionDurationMs  int64  `json:"provision_duration_ms"`
+}
+
+// RenderIdentityExport writes exported device identity in JSON or plain-text format.
+func (u *UI) RenderIdentityExport(info IdentityExportInfo, format string) error {
+	if u.JSONMode || format == "json" {
+		return writeJSONLine(u.Stdout, info)
+	}
+
+	c := u.ColorStdout
+	label := func(name string) string {
+		return style(c, ansiSlate, fmt.Sprintf("%-14s", name))
+	}
+	fmt.Fprintln(u.Stdout)
+	fmt.Fprintf(u.Stdout, "%s %s\n",
+		style(c, ansiBold+ansiCyan, "SEMEL"),
+		style(c, ansiSlate, "hardware device identity"),
+	)
+	fmt.Fprintln(u.Stdout, style(c, ansiBorder, "────────────────────────────────────────────────────"))
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Device ID"), style(c, ansiCyan, info.DeviceID))
+	fmt.Fprintf(u.Stdout, "  %s %s (%s)\n", label("Backend"), style(c, ansiWhite, info.HardwareBackend), info.KeyAlgorithm)
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Fingerprint"), style(c, ansiMint, info.KeyFingerprintSHA256))
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Provisioned"), style(c, ansiWhite, info.ProvisionedAt))
+	fmt.Fprintln(u.Stdout)
+	fmt.Fprint(u.Stdout, strings.TrimRight(info.RootPublicKeyPEM, "\n")+"\n")
 	fmt.Fprintln(u.Stdout)
 	return nil
 }

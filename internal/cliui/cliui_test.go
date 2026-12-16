@@ -256,8 +256,14 @@ func TestBoxBordersSymmetricAndAligned(t *testing.T) {
 		RuntimeProbeMs: 18,
 		SnapshotMs:     120,
 		ContainerMs:    540,
+		SignMs:         14,
+		SessionReused:  true,
 	})
-	assertSymmetricBox(t, "RenderRunSummary", buf.String())
+	summaryOut := buf.String()
+	assertSymmetricBox(t, "RenderRunSummary", summaryOut)
+	if !strings.Contains(summaryOut, "sign 14ms") || !strings.Contains(summaryOut, "session reused") {
+		t.Fatalf("expected signing timing and session reuse in TTY RunSummary, got:\n%s", summaryOut)
+	}
 
 	buf.Reset()
 	ui.RenderNotice("runtime fallback", "falling back to colima (macOS 15 precedes macOS 26)")
@@ -270,4 +276,69 @@ func TestBoxBordersSymmetricAndAligned(t *testing.T) {
 		"Remove host socket mounts.",
 	).WithRequestID("req_01a27f0899f072dfb7a4173c1765187b"))
 	assertSymmetricBox(t, "RenderError", buf.String())
+}
+
+func TestRenderNotaryUnlockLockAndIdentityExport(t *testing.T) {
+	var out bytes.Buffer
+	uiJSON := New(Options{
+		Stdout:         &out,
+		JSONMode:       true,
+		ForceTTYStdout: boolPtr(false),
+	})
+
+	if err := uiJSON.RenderUnlock(UnlockInfo{
+		SessionState:     "active",
+		SessionID:        "ses_019b1234-5678-7000-8000-000000000020",
+		DeviceID:         "dev_019b1234-5678-7000-8000-000000000010",
+		AuthMethod:       "touch_id",
+		ExpiresAt:        "2026-12-16T16:00:00Z",
+		UnlockDurationMs: 420,
+	}); err != nil {
+		t.Fatalf("RenderUnlock JSON failed: %v", err)
+	}
+	var unlocked map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &unlocked); err != nil {
+		t.Fatalf("unmarshal unlock JSON: %v", err)
+	}
+	if unlocked["session_state"] != "active" || unlocked["auth_method"] != "touch_id" {
+		t.Fatalf("unexpected unlock JSON: %v", unlocked)
+	}
+
+	out.Reset()
+	if err := uiJSON.RenderLock(LockInfo{
+		Locked:           true,
+		RevokedSessionID: "ses_019b1234-5678-7000-8000-000000000020",
+	}); err != nil {
+		t.Fatalf("RenderLock JSON failed: %v", err)
+	}
+	var locked map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &locked); err != nil {
+		t.Fatalf("unmarshal lock JSON: %v", err)
+	}
+	if locked["locked"] != true {
+		t.Fatalf("unexpected lock JSON: %v", locked)
+	}
+
+	out.Reset()
+	uiText := New(Options{
+		Stdout:         &out,
+		NoColor:        true,
+		ForceTTYStdout: boolPtr(false),
+	})
+	if err := uiText.RenderIdentityExport(IdentityExportInfo{
+		DeviceID:             "dev_019b1234-5678-7000-8000-000000000010",
+		HardwareBackend:      "apple_secure_enclave",
+		KeyAlgorithm:         "ES256",
+		RootPublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
+		KeyFingerprintSHA256: "sha256:" + strings.Repeat("a", 64),
+		ProvisionedAt:        "2026-12-16T12:00:00Z",
+	}, "text"); err != nil {
+		t.Fatalf("RenderIdentityExport text failed: %v", err)
+	}
+	if strings.Contains(out.String(), "\x1b[") {
+		t.Fatalf("expected ANSI-free text identity output")
+	}
+	if !strings.Contains(out.String(), "BEGIN PUBLIC KEY") || !strings.Contains(out.String(), "dev_019b1234-5678-7000-8000-000000000010") {
+		t.Fatalf("missing fields in text identity export: %s", out.String())
+	}
 }

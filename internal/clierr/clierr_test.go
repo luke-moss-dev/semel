@@ -4,24 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 )
+
+var requestIDPattern = regexp.MustCompile(`^req_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func TestNewRequestIDFormatAndUniqueness(t *testing.T) {
 	seen := make(map[string]struct{}, 64)
 	for range 64 {
 		id := NewRequestID()
-		if !strings.HasPrefix(id, "req_") {
-			t.Fatalf("expected req_ prefix, got %q", id)
-		}
-		if len(id) != 4+32 {
-			t.Fatalf("expected 36-char request ID, got %d (%q)", len(id), id)
-		}
-		// Version 7 nibble sits at hex index 12 (byte 6 high nibble).
-		hexPart := strings.TrimPrefix(id, "req_")
-		if hexPart[12] != '7' {
-			t.Fatalf("expected UUIDv7 version nibble '7', got %q in %q", hexPart[12], id)
+		if !requestIDPattern.MatchString(id) {
+			t.Fatalf("expected hyphenated RFC 9562 UUIDv7 with req_ prefix, got %q", id)
 		}
 		if _, dup := seen[id]; dup {
 			t.Fatalf("duplicate request ID generated: %q", id)
@@ -35,7 +30,7 @@ func TestWriteJSONSingleLineEnvelope(t *testing.T) {
 		CodeSandboxDockerSockForbidden,
 		"mounting /var/run/docker.sock is prohibited",
 		"Remove the host socket mount from the container configuration.",
-	).WithRequestID("req_019b1234567870008000000000000001")
+	).WithRequestID("req_019b1234-5678-7000-8000-000000000001")
 
 	var buf bytes.Buffer
 	if werr := WriteJSON(&buf, err); werr != nil {
@@ -61,7 +56,7 @@ func TestWriteJSONSingleLineEnvelope(t *testing.T) {
 	if decoded["fallback_allowed"] != false {
 		t.Fatalf("expected fallback_allowed=false, got %v", decoded["fallback_allowed"])
 	}
-	if decoded["request_id"] != "req_019b1234567870008000000000000001" {
+	if decoded["request_id"] != "req_019b1234-5678-7000-8000-000000000001" {
 		t.Fatalf("unexpected request_id: %v", decoded["request_id"])
 	}
 	if len(decoded) != 5 {

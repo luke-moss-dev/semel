@@ -44,6 +44,19 @@ type RunRecord struct {
 	ErrorCode      string
 }
 
+// OnboardingRecord captures local hardware provisioning and session unlock timings
+// without emitting outbound network telemetry.
+type OnboardingRecord struct {
+	RequestID           string
+	Action              string
+	DeviceID            string
+	HardwareBackend     string
+	AuthMethod          string
+	ProvisionDurationMs int64
+	UnlockDurationMs    int64
+	ErrorCode           string
+}
+
 // Logger writes structured slog JSON records strictly to a local rotating file.
 type Logger struct {
 	path   string
@@ -148,6 +161,37 @@ func (l *Logger) LogRun(rec RunRecord) {
 		attrs = append(attrs, slog.String("error_code", rec.ErrorCode))
 	}
 	l.slog.Info("local_run", attrs...)
+}
+
+// LogOnboarding emits a single structured JSON record for local identity provisioning
+// or hardware session unlock timing, omitting inapplicable durations and empty optional fields.
+func (l *Logger) LogOnboarding(rec OnboardingRecord) {
+	if l == nil || l.slog == nil {
+		return
+	}
+	attrs := []any{
+		slog.String("request_id", rec.RequestID),
+		slog.String("action", rec.Action),
+	}
+	if rec.DeviceID != "" {
+		attrs = append(attrs, slog.String("device_id", rec.DeviceID))
+	}
+	if rec.HardwareBackend != "" {
+		attrs = append(attrs, slog.String("hardware_backend", rec.HardwareBackend))
+	}
+	if rec.AuthMethod != "" {
+		attrs = append(attrs, slog.String("auth_method", rec.AuthMethod))
+	}
+	if rec.ProvisionDurationMs > 0 || (rec.Action == "identity_export" && rec.ErrorCode == "") {
+		attrs = append(attrs, slog.Int64("provision_duration_ms", rec.ProvisionDurationMs))
+	}
+	if rec.UnlockDurationMs > 0 || (rec.Action == "unlock" && rec.ErrorCode == "") {
+		attrs = append(attrs, slog.Int64("unlock_duration_ms", rec.UnlockDurationMs))
+	}
+	if rec.ErrorCode != "" {
+		attrs = append(attrs, slog.String("error_code", rec.ErrorCode))
+	}
+	l.slog.Info("onboarding", attrs...)
 }
 
 // Close flushes and closes the underlying log file handle.

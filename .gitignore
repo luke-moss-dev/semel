@@ -1,0 +1,22 @@
+# Go build artifacts and coverage
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Semel local workstation proof output and ephemeral state
+.semel/
+
+# Editor and OS metadata
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

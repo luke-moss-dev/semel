@@ -143,16 +143,18 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		)
 	}
 
-	// 2b. On macOS with a configured notary client, verify an active delegated hardware
-	// session before taking the concurrency slot, snapshotting, or starting the container.
-	useMacOSNotary := app.deps.Notary != nil && app.deps.Probe.GOOS() == "darwin"
+	// 2b. On macOS and Linux with a configured notary client, verify hardware notary
+	// readiness (or unlock a delegated session on macOS / auto-provision TPM on Linux)
+	// before taking the concurrency slot, snapshotting, or starting the container.
+	goos := app.deps.Probe.GOOS()
+	useNotary := app.deps.Notary != nil && (goos == "darwin" || goos == "linux")
 	notaryCtx := notaryipc.WithRequestID(ctx, app.requestID)
 	preRunSessionActive := false
 	notaryDeviceID := ""
-	if useMacOSNotary {
+	if useNotary {
 		st, err := app.deps.Notary.GetStatus(notaryCtx)
 		if err != nil {
-			mapped := mapNotaryError(err, app.requestID)
+			mapped := mapNotaryError(err, app.requestID, goos)
 			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
 			return mapped
 		}
@@ -167,7 +169,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			})
 			cancel()
 			if uerr != nil {
-				mapped := mapNotaryError(uerr, app.requestID)
+				mapped := mapNotaryError(uerr, app.requestID, goos)
 				logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
 				return mapped
 			}
@@ -176,14 +178,31 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				RequestID:        app.requestID,
 				Action:           "unlock",
 				DeviceID:         unlockRes.DeviceID,
+				HardwareBackend:  hardwareBackendForUnlock(unlockRes.AuthMethod, goos),
 				AuthMethod:       unlockRes.AuthMethod,
 				UnlockDurationMs: unlockRes.UnlockDurationMs,
 			})
+		case notaryipc.SessionStateTPMCleared:
+			err := clierr.New(
+				clierr.CodeNotaryTPMCleared,
+				"stored TPM 2.0 key handle was invalidated by Clear-TPM; prior device identity is dead",
+				defaultRemediationForNotaryCode(clierr.CodeNotaryTPMCleared, goos),
+			).WithRequestID(app.requestID)
+			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, err)
+			return err
+		case notaryipc.SessionStateTPMLockout:
+			err := clierr.New(
+				clierr.CodeNotaryAuthLockout,
+				"Linux TPM 2.0 is in dictionary-attack lockout mode (TPM_RC_LOCKOUT)",
+				defaultRemediationForNotaryCode(clierr.CodeNotaryAuthLockout, goos),
+			).WithRequestID(app.requestID)
+			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, err)
+			return err
 		default:
 			err := clierr.New(
 				clierr.CodeNotaryUnreachable,
 				fmt.Sprintf("hardware notary is in non-ready state %q", st.SessionState),
-				defaultRemediationForNotaryCode(clierr.CodeNotaryUnreachable),
+				defaultRemediationForNotaryCode(clierr.CodeNotaryUnreachable, goos),
 			).WithRequestID(app.requestID)
 			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, err)
 			return err
@@ -262,11 +281,11 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		app.ui.RenderNotice("rosetta diagnostic", avx2Hint)
 	}
 
-	// 5b. On macOS passing runs (exit 0), seal the execution statement through the hardware
-	// notary, pausing up to 60s for mid-run session expiry re-authentication if needed.
+	// 5b. On macOS and Linux passing runs (exit 0), seal the execution statement through
+	// the hardware notary. On macOS, pause up to 60s for mid-run session expiry re-auth.
 	var signMs int64
 	var sessionReused bool
-	if useMacOSNotary && res.ExitCode == 0 {
+	if useNotary && res.ExitCode == 0 {
 		startedAt := res.StartedAt
 		finishedAt := res.FinishedAt
 		if startedAt.IsZero() {
@@ -298,7 +317,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		signRes, serr := app.deps.Notary.SignProofBundle(notaryCtx, signParams)
 		if serr != nil {
 			var rpcErr *notaryipc.RPCError
-			if errors.As(serr, &rpcErr) && rpcErr.Code == notaryipc.CodeSessionLocked {
+			if goos == "darwin" && errors.As(serr, &rpcErr) && rpcErr.Code == notaryipc.CodeSessionLocked {
 				preRunSessionActive = false
 				if app.ui.IsTTYStderr {
 					app.ui.RenderNotice(
@@ -312,7 +331,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				})
 				cancel()
 				if uerr != nil {
-					mapped := mapNotaryError(uerr, app.requestID)
+					mapped := mapNotaryError(uerr, app.requestID, goos)
 					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
 					return mapped
 				}
@@ -321,18 +340,19 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 					RequestID:        app.requestID,
 					Action:           "unlock",
 					DeviceID:         unlockRes.DeviceID,
+					HardwareBackend:  hardwareBackendForUnlock(unlockRes.AuthMethod, goos),
 					AuthMethod:       unlockRes.AuthMethod,
 					UnlockDurationMs: unlockRes.UnlockDurationMs,
 				})
 
 				signRes, serr = app.deps.Notary.SignProofBundle(notaryCtx, signParams)
 				if serr != nil {
-					mapped := mapNotaryError(serr, app.requestID)
+					mapped := mapNotaryError(serr, app.requestID, goos)
 					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
 					return mapped
 				}
 			} else {
-				mapped := mapNotaryError(serr, app.requestID)
+				mapped := mapNotaryError(serr, app.requestID, goos)
 				logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
 				return mapped
 			}

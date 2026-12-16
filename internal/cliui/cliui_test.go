@@ -341,4 +341,77 @@ func TestRenderNotaryUnlockLockAndIdentityExport(t *testing.T) {
 	if !strings.Contains(out.String(), "BEGIN PUBLIC KEY") || !strings.Contains(out.String(), "dev_019b1234-5678-7000-8000-000000000010") {
 		t.Fatalf("missing fields in text identity export: %s", out.String())
 	}
+	if strings.Contains(out.String(), "Attestation Key") || strings.Contains(out.String(), "Endorsement Key") {
+		t.Fatalf("expected macOS identity export to omit Linux TPM sections: %s", out.String())
+	}
+
+	// Linux TPM identity export includes AK, certify info, and optional EK cert in both JSON and text.
+	linuxInfo := IdentityExportInfo{
+		DeviceID:             "dev_019b1234-5678-7000-8000-000000000030",
+		HardwareBackend:      "linux_tpm2",
+		KeyAlgorithm:         "ES256",
+		RootPublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nSKKEY\n-----END PUBLIC KEY-----\n",
+		KeyFingerprintSHA256: "sha256:" + strings.Repeat("b", 64),
+		ProvisionedAt:        "2026-12-16T12:00:00Z",
+		TPMAttestationKeyPEM: "-----BEGIN PUBLIC KEY-----\nAKKEY\n-----END PUBLIC KEY-----\n",
+		TPMSKCertifyInfoB64:  "AQID",
+		TPMSKCertifySigB64:   "BAUG",
+		TPMEKCertPEM:         "-----BEGIN CERTIFICATE-----\nEKCERT\n-----END CERTIFICATE-----\n",
+		ProvisionDurationMs:  85,
+	}
+
+	out.Reset()
+	if err := uiJSON.RenderIdentityExport(linuxInfo, "json"); err != nil {
+		t.Fatalf("RenderIdentityExport Linux JSON failed: %v", err)
+	}
+	var linuxMap map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &linuxMap); err != nil {
+		t.Fatalf("unmarshal Linux identity export JSON: %v", err)
+	}
+	if linuxMap["tpm_attestation_key_pem"] == nil || linuxMap["tpm_sk_certify_info_b64"] != "AQID" || linuxMap["tpm_ek_cert_pem"] == nil {
+		t.Fatalf("missing Linux TPM fields in JSON output: %v", linuxMap)
+	}
+
+	out.Reset()
+	if err := uiText.RenderIdentityExport(linuxInfo, "text"); err != nil {
+		t.Fatalf("RenderIdentityExport Linux text failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Attestation Key (AK):") || !strings.Contains(out.String(), "AKKEY") ||
+		!strings.Contains(out.String(), "Endorsement Key Certificate (EK):") || !strings.Contains(out.String(), "EKCERT") ||
+		!strings.Contains(out.String(), "TPM2_Certify") {
+		t.Fatalf("missing Linux TPM sections in text output:\n%s", out.String())
+	}
+
+	// RenderStatus surfaces Simulated=true in both JSON and text output.
+	out.Reset()
+	if err := uiJSON.RenderStatus(StatusInfo{
+		Runtime:         "linux-docker",
+		RuntimeRunning:  true,
+		PlatformDefault: "linux/amd64",
+		NotaryState:     "hardware_ready",
+		NotaryDetail:    "hardware notary ready",
+		HardwareBackend: "linux_tpm2",
+		Simulated:       true,
+	}); err != nil {
+		t.Fatalf("RenderStatus JSON failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"simulated":true`) {
+		t.Fatalf("expected simulated:true in JSON status output, got %s", out.String())
+	}
+
+	out.Reset()
+	if err := uiText.RenderStatus(StatusInfo{
+		Runtime:         "linux-docker",
+		RuntimeRunning:  true,
+		PlatformDefault: "linux/amd64",
+		NotaryState:     "hardware_ready",
+		NotaryDetail:    "hardware notary ready",
+		HardwareBackend: "linux_tpm2",
+		Simulated:       true,
+	}); err != nil {
+		t.Fatalf("RenderStatus text failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Simulated") {
+		t.Fatalf("expected Simulated warning in text status output, got:\n%s", out.String())
+	}
 }

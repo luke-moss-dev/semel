@@ -1,0 +1,118 @@
+name: Linux TPM 2.0 Notary CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-tpm-notary:
+    name: Linux TPM 2.0, swtpm & systemd Hardening
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install swtpm and systemd tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends swtpm swtpm-tools
+
+      - name: Run Go vet and race unit test suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./internal/... ./pkg/... ./cmd/...
+
+      - name: Run real swtpm TPM 2.0 end-to-end integration tests
+        run: |
+          go test -race -count=1 -tags semel_ci_swtpm -v -run TestSWTPM ./cmd/semel-notary-linux/...
+
+      - name: Build production Linux binaries and audit zero simulator symbols
+        run: |
+          CGO_ENABLED=0 go build -o /tmp/semel ./cmd/semel
+          CGO_ENABLED=0 go build -o /tmp/semel-notary-linux ./cmd/semel-notary-linux
+          for bin in /tmp/semel /tmp/semel-notary-linux; do
+            if go tool nm "$bin" | grep -i swtpm; then
+              echo "ERROR: production binary $bin contains simulator symbols"
+              exit 1
+            fi
+          done
+
+      - name: Verify production binary rejects simulated TPM over device interface
+        run: |
+          go test -race -count=1 -v -run TestProductionBinary ./cmd/semel-notary-linux/...
+
+      - name: Verify hardened systemd unit, security posture, and socket DAC
+        run: |
+          sudo install -m 0755 /tmp/semel-notary-linux /usr/local/bin/semel-notary-linux
+          sudo mkdir -p /etc/sysusers.d /etc/tmpfiles.d
+          sudo cp deploy/packaging/linux/semel-notary.sysusers.conf /etc/sysusers.d/
+          sudo cp deploy/packaging/linux/semel-notary.tmpfiles.conf /etc/tmpfiles.d/
+          sudo systemd-sysusers
+          sudo systemd-tmpfiles --create /etc/tmpfiles.d/semel-notary.tmpfiles.conf
+          systemd-analyze verify deploy/packaging/linux/semel-notary.service
+          sudo cp deploy/packaging/linux/semel-notary.service /etc/systemd/system/semel-notary.service
+          sudo systemctl daemon-reload
+          systemd-analyze security --threshold=20 semel-notary.service --no-pager
+          # Verify critical isolation directives remain present in the unit.
+          for directive in \
+            "User=semel-notary" \
+            "Group=semel-notary" \
+            "SupplementaryGroups=tss" \
+            "SupplementaryGroups=semel" \
+            "DevicePolicy=closed" \
+            "DeviceAllow=/dev/tpmrm0 rwm" \
+            "NoNewPrivileges=true" \
+            "ProtectSystem=strict" \
+            "ProtectHome=true" \
+            "SystemCallErrorNumber=EPERM"; do
+            grep -Fq "$directive" deploy/packaging/linux/semel-notary.service
+          done
+
+          # Verify kernel DAC on 0660 semel-notary:semel socket accepts supplementary-group
+          # `semel` caller and rejects non-member with exit 2 (SEMEL_NOTARY_UNREACHABLE).
+          CGO_ENABLED=0 go build -tags semel_ci_swtpm -o /tmp/semel-notary-linux-ci ./cmd/semel-notary-linux
+          sudo install -m 0755 /tmp/semel /usr/local/bin/semel
+          sudo useradd -M -s /bin/sh -G semel semel-member
+          sudo useradd -M -s /bin/sh semel-outsider
+          DAC_DIR="$(mktemp -d /tmp/semel-dac-XXXXXX)"
+          sudo mkdir -p "$DAC_DIR/tpmstate" "$DAC_DIR/state"
+          sudo chown -R semel-notary:semel-notary "$DAC_DIR"
+          sudo chmod 0755 "$DAC_DIR"
+          sudo -u semel-notary swtpm socket --tpm2 \
+            --tpmstate "dir=$DAC_DIR/tpmstate" \
+            --server "type=unixio,path=$DAC_DIR/swtpm.sock" \
+            --flags not-need-init,startup-clear &
+          SWTPM_PID=$!
+          for _ in $(seq 1 50); do [ -S "$DAC_DIR/swtpm.sock" ] && break; sleep 0.1; done
+          sudo -u semel-notary -g semel-notary /tmp/semel-notary-linux-ci \
+            --socket /run/semel/notary.sock \
+            --state "$DAC_DIR/state/state.json" \
+            --socket-mode 0660 \
+            --socket-group semel \
+            --swtpm-socket "$DAC_DIR/swtpm.sock" &
+          NOTARY_PID=$!
+          trap 'sudo kill "$NOTARY_PID" "$SWTPM_PID" 2>/dev/null || true; sudo rm -rf "$DAC_DIR"' EXIT
+          for _ in $(seq 1 50); do [ -S /run/semel/notary.sock ] && break; sleep 0.1; done
+          stat -c '%a %U:%G' /run/semel/notary.sock | grep -qx '660 semel-notary:semel'
+
+          # Supplementary-group member succeeds on 0660 socket.
+          sudo -u semel-member SEMEL_NOTARY_SOCKET=/run/semel/notary.sock /usr/local/bin/semel --json unlock >/dev/null
+
+          # Non-member is refused by kernel DAC with exit 2 and SEMEL_NOTARY_UNREACHABLE.
+          set +e
+          OUTSIDER_ERR="$(sudo -u semel-outsider SEMEL_NOTARY_SOCKET=/run/semel/notary.sock /usr/local/bin/semel --json unlock 2>&1 >/dev/null)"
+          OUTSIDER_RC=$?
+          set -e
+          test "$OUTSIDER_RC" -eq 2
+          echo "$OUTSIDER_ERR" | grep -q '"code":"SEMEL_NOTARY_UNREACHABLE"'

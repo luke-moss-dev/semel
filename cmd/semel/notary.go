@@ -228,27 +228,47 @@ func newStatusCommand(app *appContext) *cobra.Command {
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			sel, err := sandbox.SelectRuntime(ctx, app.deps.Getenv("SEMEL_RUNTIME"), app.deps.Probe)
-			if err != nil {
-				return err
-			}
-			rt, err := app.deps.NewRuntime(sel.Driver)
-			if err != nil {
-				return err
-			}
-			health, err := rt.Probe(ctx)
-			if err != nil {
-				return err
+			info := cliui.StatusInfo{
+				PlatformDefault: sandbox.DefaultPlatform(app.deps.Probe),
 			}
 
-			info := cliui.StatusInfo{
-				Runtime:          string(health.Driver),
-				RuntimeRunning:   health.Running,
-				RuntimeVersion:   health.Version,
-				PlatformDefault:  sandbox.DefaultPlatform(app.deps.Probe),
-				RosettaAvailable: health.RosettaAvailable,
-				RuntimeStartHint: health.StartHint,
-				FallbackNotice:   sel.FallbackNotice,
+			sel, selErr := sandbox.SelectRuntime(ctx, app.deps.Getenv("SEMEL_RUNTIME"), app.deps.Probe)
+			if selErr != nil {
+				norm := clierr.Normalize(selErr, clierr.CodeRuntimeUnavailable, app.requestID)
+				info.Runtime = "unavailable"
+				info.RuntimeRunning = false
+				info.RuntimeErrorCode = norm.Code
+				info.RuntimeStartHint = norm.Remediation
+				if info.RuntimeStartHint == "" {
+					info.RuntimeStartHint = norm.Message
+				}
+			} else if rt, rerr := app.deps.NewRuntime(sel.Driver); rerr != nil {
+				norm := clierr.Normalize(rerr, clierr.CodeRuntimeUnavailable, app.requestID)
+				info.Runtime = string(sel.Driver)
+				info.RuntimeRunning = false
+				info.RuntimeErrorCode = norm.Code
+				info.RuntimeStartHint = norm.Remediation
+				if info.RuntimeStartHint == "" {
+					info.RuntimeStartHint = norm.Message
+				}
+				info.FallbackNotice = sel.FallbackNotice
+			} else if health, perr := rt.Probe(ctx); perr != nil {
+				norm := clierr.Normalize(perr, clierr.CodeRuntimeUnavailable, app.requestID)
+				info.Runtime = string(sel.Driver)
+				info.RuntimeRunning = false
+				info.RuntimeErrorCode = norm.Code
+				info.RuntimeStartHint = norm.Remediation
+				if info.RuntimeStartHint == "" {
+					info.RuntimeStartHint = norm.Message
+				}
+				info.FallbackNotice = sel.FallbackNotice
+			} else {
+				info.Runtime = string(health.Driver)
+				info.RuntimeRunning = health.Running
+				info.RuntimeVersion = health.Version
+				info.RosettaAvailable = health.RosettaAvailable
+				info.RuntimeStartHint = health.StartHint
+				info.FallbackNotice = sel.FallbackNotice
 			}
 
 			notaryStatus, nerr := app.notaryClient().GetStatus(notaryipc.WithRequestID(ctx, app.requestID))

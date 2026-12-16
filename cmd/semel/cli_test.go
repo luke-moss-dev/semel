@@ -1536,4 +1536,45 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("status_shows_notary_even_when_runtime_unavailable", func(t *testing.T) {
+		noRuntimeProbe := stubProbe{goos: "linux", goarch: "amd64", bins: map[string]string{}}
+		fake := &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				return &notaryipc.GetStatusResult{
+					Platform:        "linux",
+					HardwareBackend: notaryipc.BackendLinuxTPM2,
+					DeviceID:        deviceID,
+					KeyProvisioned:  true,
+					SessionState:    notaryipc.SessionStateHardwareReady,
+					AuthMethod:      notaryipc.AuthMethodTPMHardware,
+					Simulated:       true,
+				}, nil
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          noRuntimeProbe,
+			Snapshotter:    stubSnapshotter{},
+			Notary:         fake,
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+		if code := Execute(context.Background(), []string{"--json", "status"}, deps); code != 0 {
+			t.Fatalf("expected status exit 0 even when container runtime is missing, got %d (stderr=%s)", code, stderr.String())
+		}
+		var st cliui.StatusInfo
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &st); err != nil {
+			t.Fatalf("unmarshal status JSON: %v", err)
+		}
+		if st.Runtime != "unavailable" || st.RuntimeRunning || st.RuntimeErrorCode != clierr.CodeRuntimeUnavailable ||
+			st.NotaryState != notaryipc.SessionStateHardwareReady || !st.Simulated {
+			t.Fatalf("unexpected status payload without runtime: %+v", st)
+		}
+	})
 }

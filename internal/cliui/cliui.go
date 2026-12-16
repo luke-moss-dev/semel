@@ -371,6 +371,7 @@ type StatusInfo struct {
 	Runtime           string `json:"runtime"`
 	RuntimeRunning    bool   `json:"runtime_running"`
 	RuntimeVersion    string `json:"runtime_version,omitempty"`
+	RuntimeErrorCode  string `json:"runtime_error_code,omitempty"`
 	PlatformDefault   string `json:"platform_default"`
 	RosettaAvailable  bool   `json:"rosetta_available"`
 	RuntimeStartHint  string `json:"runtime_start_hint,omitempty"`
@@ -397,7 +398,11 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	c := u.ColorStdout
 	rtBadge := style(c, ansiBold+ansiMint, "RUNNING")
 	if !st.RuntimeRunning {
-		rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
+		if st.Runtime == "unavailable" {
+			rtBadge = style(c, ansiBold+ansiRed, "UNAVAILABLE")
+		} else {
+			rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
+		}
 	}
 
 	notarySeq := ansiAmber + ansiBold
@@ -423,7 +428,8 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 	}
 	fmt.Fprintln(u.Stdout)
 	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Platform"), style(c, ansiCyan, st.PlatformDefault))
-	if st.RosettaAvailable || st.PlatformDefault == "linux/arm64" {
+	isMacRuntime := st.Runtime == "apple-container" || st.Runtime == "colima" || st.HardwareBackend == "apple_secure_enclave"
+	if st.RosettaAvailable || (isMacRuntime && st.PlatformDefault == "linux/arm64") {
 		rosettaText := style(c, ansiSlate, "unavailable")
 		if st.RosettaAvailable {
 			rosettaText = style(c, ansiMint, "available (linux/amd64)")

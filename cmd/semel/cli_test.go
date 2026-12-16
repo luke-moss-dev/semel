@@ -500,6 +500,7 @@ func TestCLIPolicyAndRuntimeErrorsExit2WithJSONEnvelope(t *testing.T) {
 				},
 				Snapshotter: stubSnapshotter{},
 				NewRuntime:  func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rt, nil },
+				Notary:      notaryipc.NewUnreachableClient("hardware notary service is unreachable", ""),
 				LockDir:     t.TempDir(),
 				LogPath:     filepath.Join(t.TempDir(), "semel.jsonl"),
 			}
@@ -751,6 +752,9 @@ func (f *fakeNotaryClient) GetStatus(ctx context.Context) (*notaryipc.GetStatusR
 }
 
 func (f *fakeNotaryClient) ExportIdentity(ctx context.Context, p notaryipc.ExportIdentityParams) (*notaryipc.ExportIdentityResult, error) {
+	if f.exportFn == nil {
+		return nil, nil
+	}
 	return f.exportFn(ctx, p)
 }
 
@@ -1539,7 +1543,14 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 	})
 
 	t.Run("linux_run_auto_provisions_seals_and_blocks_faults", func(t *testing.T) {
-		// Passing run on unprovisioned Linux TPM calls UnlockSession then SignProofBundle and exits 0.
+		// Passing run on unprovisioned Linux TPM calls UnlockSession then SignProofBundle,
+		// persists an offline-verifiable linux_tpm2_v1 proof bundle, and logs device_id.
+		linuxRootPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate linux root key: %v", err)
+		}
+		linuxRootSPKI, _ := x509.MarshalPKIXPublicKey(&linuxRootPriv.PublicKey)
+		linuxRootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: linuxRootSPKI}))
 		rtPass := makeLinuxRuntime(0)
 		fake := &fakeNotaryClient{
 			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
@@ -1547,6 +1558,14 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 					Platform:        "linux",
 					HardwareBackend: notaryipc.BackendLinuxTPM2,
 					SessionState:    notaryipc.SessionStateUnprovisioned,
+				}, nil
+			},
+			exportFn: func(_ context.Context, _ notaryipc.ExportIdentityParams) (*notaryipc.ExportIdentityResult, error) {
+				return &notaryipc.ExportIdentityResult{
+					DeviceID:           deviceID,
+					HardwareBackend:    notaryipc.BackendLinuxTPM2,
+					RootPublicKeyPEM:   linuxRootPEM,
+					KeyFingerprintSHA256: notaryipc.SPKIFingerprint(linuxRootSPKI),
 				}, nil
 			},
 			unlockFn: func(_ context.Context, _ notaryipc.UnlockSessionParams) (*notaryipc.UnlockSessionResult, error) {
@@ -1562,7 +1581,7 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 					t.Fatalf("unexpected sign params: %+v", p.StatementInput)
 				}
 				return &notaryipc.SignProofBundleResult{
-					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, nil, true),
+					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, linuxRootPriv, true),
 					SigningDurationMs: 9,
 					SessionReused:     false,
 				}, nil
@@ -1570,6 +1589,7 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 		}
 
 		var stdout, stderr bytes.Buffer
+		logPath := filepath.Join(t.TempDir(), "semel.jsonl")
 		deps := Deps{
 			Stdout:         &stdout,
 			Stderr:         &stderr,
@@ -1581,7 +1601,7 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtPass, nil },
 			Notary:         fake,
 			LockDir:        t.TempDir(),
-			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+			LogPath:        logPath,
 		}
 
 		if code := Execute(context.Background(), []string{"--json", "run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 0 {
@@ -1589,6 +1609,61 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 		}
 		if fake.unlockCalls != 1 || fake.signCalls != 1 {
 			t.Fatalf("expected 1 unlock and 1 sign call, got unlock=%d sign=%d", fake.unlockCalls, fake.signCalls)
+		}
+		var summary cliui.RunSummary
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &summary); err != nil {
+			t.Fatalf("unmarshal Linux RunSummary: %v (stdout=%q)", err, stdout.String())
+		}
+		if summary.DeviceID != deviceID || summary.ProofPath == "" {
+			t.Fatalf("expected DeviceID=%q and non-empty ProofPath in Linux RunSummary, got %+v", deviceID, summary)
+		}
+		bundleBytes, err := os.ReadFile(summary.ProofPath)
+		if err != nil {
+			t.Fatalf("read persisted Linux proof bundle %q: %v", summary.ProofPath, err)
+		}
+		if _, err := attest.VerifyOffline(bundleBytes, &linuxRootPriv.PublicKey, time.Now().UTC()); err != nil {
+			t.Fatalf("VerifyOffline on persisted Linux CLI bundle failed: %v", err)
+		}
+		rawLog, _ := os.ReadFile(logPath)
+		if !strings.Contains(string(rawLog), `"device_id":"`+deviceID+`"`) {
+			t.Fatalf("expected device_id %q in local run log, got:\n%s", deviceID, string(rawLog))
+		}
+
+		// Mid-run Linux SignProofBundle lockout error must fail closed with exit 2, never invoke interactive UnlockSession, and write zero proof.
+		failOut := filepath.Join(t.TempDir(), "should-not-write.dsse.json")
+		fakeMidErr := &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				return &notaryipc.GetStatusResult{
+					Platform:        "linux",
+					HardwareBackend: notaryipc.BackendLinuxTPM2,
+					DeviceID:        deviceID,
+					KeyProvisioned:  true,
+					SessionState:    notaryipc.SessionStateHardwareReady,
+					AuthMethod:      notaryipc.AuthMethodTPMHardware,
+				}, nil
+			},
+			unlockFn: func(_ context.Context, _ notaryipc.UnlockSessionParams) (*notaryipc.UnlockSessionResult, error) {
+				return nil, errors.New("Linux must never invoke interactive re-auth unlock after SignProofBundle failure")
+			},
+			signFn: func(_ context.Context, _ notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+				return nil, &notaryipc.RPCError{Code: notaryipc.CodeAuthLockout, Message: "TPM_RC_LOCKOUT mid-run", FallbackAllowed: true}
+			},
+		}
+		stdout.Reset()
+		stderr.Reset()
+		deps.Notary = fakeMidErr
+		if code := Execute(context.Background(), []string{"run", "--repo", t.TempDir(), "--output", failOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 2 {
+			t.Fatalf("expected exit 2 on mid-run Linux SignProofBundle lockout, got %d", code)
+		}
+		if fakeMidErr.unlockCalls != 0 {
+			t.Fatalf("expected zero UnlockSession calls on Linux signing failure, got %d", fakeMidErr.unlockCalls)
+		}
+		var midEnv clierr.Envelope
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &midEnv); err != nil || midEnv.Code != clierr.CodeNotaryAuthLockout {
+			t.Fatalf("expected %s JSON stderr on Linux mid-run lockout, got %q (err=%v)", clierr.CodeNotaryAuthLockout, stderr.String(), err)
+		}
+		if _, err := os.Stat(failOut); !os.IsNotExist(err) {
+			t.Fatalf("expected zero proof file written on Linux mid-run signing failure")
 		}
 
 		// Failing container command returns exit 1 and never calls SignProofBundle.
@@ -2028,6 +2103,68 @@ func TestCLIProofPersistenceOfflineVerifySuppressionAndGitConfigImmunity(t *test
 		}
 		if _, err := os.Stat(mismatchOut); !os.IsNotExist(err) {
 			t.Fatalf("expected zero file written on mismatched bundle binding")
+		}
+
+		// Default-path symlinked .semel directory inside repo must be blocked by WriteProofBundleAtomicUnderRoot.
+		outsideDir := t.TempDir()
+		repoSym := t.TempDir()
+		if err := os.Symlink(outsideDir, filepath.Join(repoSym, ".semel")); err != nil {
+			t.Fatalf("symlink .semel: %v", err)
+		}
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil }
+		deps.Notary = makeNotary(false)
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", repoSym, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 2 {
+			t.Fatalf("expected exit 2 when default .semel dir is a symlink, got %d", code)
+		}
+		env = clierr.Envelope{}
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeProofWriteFailed {
+			t.Fatalf("expected %s JSON stderr on symlinked .semel dir, got %q (err=%v)", clierr.CodeProofWriteFailed, stderr.String(), err)
+		}
+		if entries, _ := os.ReadDir(outsideDir); len(entries) != 0 {
+			t.Fatalf("symlinked .semel dir wrote proof outside repository: %v", entries)
+		}
+
+		// Forged root delegation signature is rejected pre-write when ExportIdentity supplies workstation root key.
+		wrongRootPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		rootSPKI, _ := x509.MarshalPKIXPublicKey(&rootPriv.PublicKey)
+		rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rootSPKI}))
+		forgedRootOut := filepath.Join(t.TempDir(), "forged-root.dsse.json")
+		forgedRootNotary := makeNotary(false)
+		forgedRootNotary.exportFn = func(_ context.Context, _ notaryipc.ExportIdentityParams) (*notaryipc.ExportIdentityResult, error) {
+			return &notaryipc.ExportIdentityResult{
+				DeviceID:          deviceID,
+				HardwareBackend:   notaryipc.BackendAppleSecureEnclave,
+				RootPublicKeyPEM:  rootPEM,
+				KeyFingerprintSHA256: notaryipc.SPKIFingerprint(rootSPKI),
+			}, nil
+		}
+		forgedRootNotary.signFn = func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+			// Bundle signed under wrongRootPriv instead of workstation rootPriv.
+			return &notaryipc.SignProofBundleResult{
+				DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, wrongRootPriv, false),
+				SigningDurationMs: 10,
+				SessionReused:     true,
+			}, nil
+		}
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil }
+		deps.Notary = forgedRootNotary
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", t.TempDir(), "--output", forgedRootOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 2 {
+			t.Fatalf("expected exit 2 on forged root delegation signature, got %d", code)
+		}
+		env = clierr.Envelope{}
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeProofInvalid {
+			t.Fatalf("expected %s JSON stderr on forged root delegation signature, got %q (err=%v)", clierr.CodeProofInvalid, stderr.String(), err)
+		}
+		if _, err := os.Stat(forgedRootOut); !os.IsNotExist(err) {
+			t.Fatalf("expected zero file written on forged root delegation signature")
 		}
 	})
 }

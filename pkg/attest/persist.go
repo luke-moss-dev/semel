@@ -31,6 +31,10 @@ func ValidateProofOutputPath(destPath string) error {
 	if strings.HasSuffix(trimmed, string(os.PathSeparator)) || strings.HasSuffix(trimmed, "/") {
 		return fmt.Errorf("proof bundle output path %q must be a file path, not a directory", destPath)
 	}
+	slashTrimmed := filepath.ToSlash(trimmed)
+	if slashTrimmed == "." || slashTrimmed == ".." || strings.HasSuffix(slashTrimmed, "/.") || strings.HasSuffix(slashTrimmed, "/..") {
+		return fmt.Errorf("proof bundle output path %q must be a file path, not a directory", destPath)
+	}
 	return checkDestinationLeaf(filepath.Clean(trimmed))
 }
 

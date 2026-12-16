@@ -424,6 +424,9 @@ func TestAppleContainerDriverHappyPathAndConcurrentNetwork(t *testing.T) {
 		case strings.HasPrefix(joined, "volume create -s 16G semel-ws-"):
 			sawVol16G = true
 		case strings.Contains(joined, "--name semel-load-"):
+			if !strings.Contains(joined, "--user 0") {
+				t.Fatalf("expected --user 0 on apple loader args, got %q", joined)
+			}
 			if string(c.StdinData) != "tar-payload" {
 				t.Fatalf("expected tar-payload on loader stdin, got %q", string(c.StdinData))
 			}

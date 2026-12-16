@@ -125,6 +125,11 @@ func TestWriteProofBundleAtomicAndSafetyChecks(t *testing.T) {
 	if err := ValidateProofOutputPath(dir + "/"); err == nil {
 		t.Fatalf("expected ValidateProofOutputPath to reject trailing slash")
 	}
+	for _, dotPath := range []string{".", "..", dir + "/nonexistent/.", dir + "/nonexistent/.."} {
+		if err := ValidateProofOutputPath(dotPath); err == nil {
+			t.Fatalf("expected ValidateProofOutputPath to reject dot directory path %q", dotPath)
+		}
+	}
 	if err := ValidateProofOutputPath(filepath.Join(dir, "fresh.dsse.json")); err != nil {
 		t.Fatalf("expected ValidateProofOutputPath to accept fresh file path: %v", err)
 	}

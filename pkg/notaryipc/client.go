@@ -99,7 +99,7 @@ func (c *rpcClient) call(ctx context.Context, method string, params any, timeout
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         fmt.Sprintf("decode %s response envelope: %v", method, err),
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       reqID,
 		}
 	}
@@ -117,7 +117,7 @@ func (c *rpcClient) call(ctx context.Context, method string, params any, timeout
 			return &RPCError{
 				Code:            CodeInvalidRequest,
 				Message:         fmt.Sprintf("decode %s response result: %v", method, err),
-				FallbackAllowed: true,
+				FallbackAllowed: false,
 				RequestID:       reqID,
 			}
 		}

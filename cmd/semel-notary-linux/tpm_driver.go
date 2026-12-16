@@ -168,7 +168,7 @@ func (d *TPMDriver) getInfoLocked(refreshPermanent bool) (*TPMInfo, error) {
 			return nil, errors.New("TPM did not report a valid non-zero TPM_PT_MANUFACTURER")
 		}
 
-		mfg := decodeASCIIUint32(mfgVal)
+		mfg := strings.TrimRight(decodeASCIIUint32(mfgVal), "\x00")
 		var vendorBuf strings.Builder
 		for _, pt := range []tpm2.TPMPT{
 			tpm2.TPMPTVendorString1,
@@ -357,14 +357,20 @@ func (d *TPMDriver) EvictHandles(handles ...uint32) error {
 	if _, err := d.getInfoLocked(false); err != nil {
 		return err
 	}
-	t, err := d.ensureOpenLocked()
-	if err != nil {
-		return err
-	}
 	var firstErr error
 	for _, h := range handles {
-		if err := evictHandleIfPresent(t, h); err != nil && firstErr == nil {
-			firstErr = d.handleCommandErrorLocked(err)
+		t, err := d.ensureOpenLocked()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		if err := evictHandleIfPresent(t, h); err != nil {
+			mapped := d.handleCommandErrorLocked(err)
+			if firstErr == nil {
+				firstErr = mapped
+			}
 		}
 	}
 	return firstErr
@@ -409,7 +415,9 @@ func (d *TPMDriver) Provision(skHandle, akHandle uint32, forceEvict bool) (*Prov
 		return nil, d.handleCommandErrorLocked(fmt.Errorf("create transient P-256 SRK: %w", err))
 	}
 	defer func() {
-		_, _ = tpm2.FlushContext{FlushHandle: srkRsp.ObjectHandle}.Execute(t)
+		if d.tpm != nil {
+			_, _ = tpm2.FlushContext{FlushHandle: srkRsp.ObjectHandle}.Execute(d.tpm)
+		}
 	}()
 
 	srkAuth := tpm2.AuthHandle{
@@ -425,11 +433,15 @@ func (d *TPMDriver) Provision(skHandle, akHandle uint32, forceEvict bool) (*Prov
 		if committed {
 			return
 		}
+		rb, err := d.ensureOpenLocked()
+		if err != nil {
+			return
+		}
 		if akPersisted {
-			_ = evictHandleIfPresent(t, akHandle)
+			_ = evictHandleIfPresent(rb, akHandle)
 		}
 		if skPersisted {
-			_ = evictHandleIfPresent(t, skHandle)
+			_ = evictHandleIfPresent(rb, skHandle)
 		}
 	}()
 

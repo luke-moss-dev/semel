@@ -172,6 +172,81 @@ jobs:
         run: |
           go test -race -count=1 -v -run TestProductionBinary ./cmd/semel-notary-linux/...
 
+      - name: Verify hardened systemd unit, seccomp startup, and socket kernel DAC
+        run: |
+          sudo install -m 0755 /tmp/semel-notary-linux /usr/local/bin/semel-notary-linux
+          sudo mkdir -p /etc/sysusers.d /etc/tmpfiles.d
+          sudo cp deploy/packaging/linux/semel-notary.sysusers.conf /etc/sysusers.d/
+          sudo cp deploy/packaging/linux/semel-notary.tmpfiles.conf /etc/tmpfiles.d/
+          sudo systemd-sysusers
+          sudo systemd-tmpfiles --create /etc/tmpfiles.d/semel-notary.tmpfiles.conf
+          systemd-analyze verify deploy/packaging/linux/semel-notary.service
+          sudo cp deploy/packaging/linux/semel-notary.service /etc/systemd/system/semel-notary.service
+          sudo systemctl daemon-reload
+          systemd-analyze security --threshold=20 semel-notary.service --no-pager
+          for directive in \
+            "User=semel-notary" \
+            "Group=semel" \
+            "SupplementaryGroups=tss" \
+            "DevicePolicy=closed" \
+            "DeviceAllow=/dev/tpmrm0 rwm" \
+            "NoNewPrivileges=true" \
+            "ProtectSystem=strict" \
+            "ProtectHome=true" \
+            "SystemCallErrorNumber=EPERM"; do
+            grep -Fq "$directive" deploy/packaging/linux/semel-notary.service
+          done
+
+          # Exercise semel-notary-linux under systemd seccomp filtering (~@privileged @resources)
+          # and verify 0660 semel-notary:semel kernel DAC for supplementary-group vs outsider callers.
+          CGO_ENABLED=0 go build -tags semel_ci_swtpm -o /tmp/semel-notary-linux-ci ./cmd/semel-notary-linux
+          sudo install -m 0755 /tmp/semel /usr/local/bin/semel
+          sudo install -m 0755 /tmp/semel-notary-linux-ci /usr/local/bin/semel-notary-linux-ci
+          sudo useradd -M -s /bin/sh -G semel semel-member
+          sudo useradd -M -s /bin/sh semel-outsider
+          DAC_DIR="$(mktemp -d /tmp/semel-dac-XXXXXX)"
+          sudo mkdir -p "$DAC_DIR/tpmstate" "$DAC_DIR/state"
+          sudo chown -R semel-notary:semel-notary "$DAC_DIR"
+          sudo chmod 0755 "$DAC_DIR"
+          sudo -u semel-notary swtpm socket --tpm2 \
+            --tpmstate "dir=$DAC_DIR/tpmstate" \
+            --server "type=unixio,path=$DAC_DIR/swtpm.sock" \
+            --flags not-need-init,startup-clear &
+          SWTPM_PID=$!
+          trap 'sudo systemctl stop semel-notary-ci-dac.service 2>/dev/null || true; sudo kill "$SWTPM_PID" 2>/dev/null || true; sudo rm -rf "$DAC_DIR"' EXIT
+          for _ in $(seq 1 50); do [ -S "$DAC_DIR/swtpm.sock" ] && break; sleep 0.1; done
+
+          sudo systemd-run --unit=semel-notary-ci-dac \
+            --property=User=semel-notary \
+            --property=Group=semel \
+            --property=SupplementaryGroups=tss \
+            --property=NoNewPrivileges=true \
+            --property=SystemCallArchitectures=native \
+            --property=SystemCallErrorNumber=EPERM \
+            --property=SystemCallFilter=@system-service \
+            --property="SystemCallFilter=~@privileged @resources" \
+            --property=UMask=0077 \
+            /usr/local/bin/semel-notary-linux-ci \
+              --socket /run/semel/notary.sock \
+              --state "$DAC_DIR/state/state.json" \
+              --socket-mode 0660 \
+              --socket-group semel \
+              --swtpm-socket "$DAC_DIR/swtpm.sock"
+
+          for _ in $(seq 1 50); do [ -S /run/semel/notary.sock ] && break; sleep 0.1; done
+          stat -c '%a %U:%G' /run/semel/notary.sock | grep -qx '660 semel-notary:semel'
+
+          # Supplementary-group member succeeds on 0660 socket.
+          sudo -u semel-member SEMEL_NOTARY_SOCKET=/run/semel/notary.sock /usr/local/bin/semel --json unlock >/dev/null
+
+          # Non-member is refused by kernel DAC with exit 2 and SEMEL_NOTARY_UNREACHABLE.
+          set +e
+          OUTSIDER_ERR="$(sudo -u semel-outsider SEMEL_NOTARY_SOCKET=/run/semel/notary.sock /usr/local/bin/semel --json unlock 2>&1 >/dev/null)"
+          OUTSIDER_RC=$?
+          set -e
+          test "$OUTSIDER_RC" -eq 2
+          echo "$OUTSIDER_ERR" | grep -q '"code":"SEMEL_NOTARY_UNREACHABLE"'
+
   release-gate:
     name: Release Gate
     runs-on: ubuntu-latest

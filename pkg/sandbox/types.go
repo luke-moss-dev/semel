@@ -243,6 +243,7 @@ var forbiddenSocketPaths = []string{
 // Ancestor directories whose direct mount would expose one of the forbidden sockets.
 var forbiddenSocketAncestors = map[string]struct{}{
 	"/":           {},
+	"/private":    {},
 	"/var":        {},
 	"/var/run":    {},
 	"/run":        {},
@@ -273,10 +274,17 @@ func ValidateMounts(mounts []MountSpec) error {
 				"Remove commas, NUL bytes, and newlines from mount source and target paths.",
 			)
 		}
-		if !strings.HasPrefix(m.Target, "/") {
+		if m.Source != strings.TrimSpace(m.Source) || !filepath.IsAbs(m.Source) {
 			return clierr.New(
 				clierr.CodeSandboxInvalidSpec,
-				fmt.Sprintf("mount target %q must be an absolute path inside the container", m.Target),
+				fmt.Sprintf("mount source %q must be a clean absolute host path", m.Source),
+				"Pass mounts with clean absolute host source paths without leading or trailing whitespace.",
+			)
+		}
+		if m.Target != strings.TrimSpace(m.Target) || !strings.HasPrefix(m.Target, "/") {
+			return clierr.New(
+				clierr.CodeSandboxInvalidSpec,
+				fmt.Sprintf("mount target %q must be a clean absolute path inside the container", m.Target),
 				"Use an absolute container target path such as `/etc/ssl/certs/custom.crt`.",
 			)
 		}
@@ -324,6 +332,14 @@ func containsForbiddenMountChars(s string) bool {
 	return strings.ContainsAny(s, ",\x00\r\n")
 }
 
+func configuredNotarySocketPath() string {
+	raw := strings.TrimSpace(os.Getenv("SEMEL_NOTARY_SOCKET"))
+	if raw == "" || !filepath.IsAbs(raw) {
+		return ""
+	}
+	return normalizeDarwinPrivatePrefix(raw)
+}
+
 func isForbiddenSocketExact(cleanPath string) bool {
 	norm := normalizeDarwinPrivatePrefix(cleanPath)
 	for _, forbidden := range forbiddenSocketPaths {
@@ -331,9 +347,16 @@ func isForbiddenSocketExact(cleanPath string) bool {
 			return true
 		}
 	}
+	if custom := configuredNotarySocketPath(); custom != "" && norm == custom {
+		return true
+	}
 	// Rootless Podman socket: /run/user/<uid>/podman/podman.sock
+	// Rootless Docker socket: /run/user/<uid>/docker.sock
 	parts := strings.Split(norm, "/")
 	if len(parts) == 6 && parts[0] == "" && parts[1] == "run" && parts[2] == "user" && parts[3] != "" && parts[4] == "podman" && parts[5] == "podman.sock" {
+		return true
+	}
+	if len(parts) == 5 && parts[0] == "" && parts[1] == "run" && parts[2] == "user" && parts[3] != "" && parts[4] == "docker.sock" {
 		return true
 	}
 	return false
@@ -347,8 +370,14 @@ func isForbiddenSocketOrAncestor(cleanPath string) bool {
 	if _, blocked := forbiddenSocketAncestors[norm]; blocked {
 		return true
 	}
-	// Rootless Podman socket directory: /run/user/<uid>/podman
+	if custom := configuredNotarySocketPath(); custom != "" && norm == filepath.ToSlash(filepath.Dir(custom)) {
+		return true
+	}
+	// Rootless socket ancestor directories: /run/user/<uid> and /run/user/<uid>/podman
 	parts := strings.Split(norm, "/")
+	if len(parts) == 4 && parts[0] == "" && parts[1] == "run" && parts[2] == "user" && parts[3] != "" {
+		return true
+	}
 	if len(parts) == 5 && parts[0] == "" && parts[1] == "run" && parts[2] == "user" && parts[3] != "" && parts[4] == "podman" {
 		return true
 	}

@@ -88,6 +88,16 @@ final class SecureEnclaveKey: HardwareSigningKey, @unchecked Sendable {
                     fallbackAllowed: false
                 )
             }
+            let boundWrapper = try SecureEnclaveKey(secKey: boundKey, isPermanentRoot: true, keyLabel: keyLabel)
+            guard boundWrapper.fingerprintSHA256 == self.fingerprintSHA256 else {
+                throw NotaryError(
+                    code: .sessionLocked,
+                    message: "Secure Enclave root key changed concurrently before signing",
+                    remediation: "Retry `semel unlock` to mint a fresh delegated session under the active root key.",
+                    fallbackAllowed: true,
+                    retryable: true
+                )
+            }
             signingKey = boundKey
         } else {
             signingKey = secKey

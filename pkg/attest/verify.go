@@ -270,7 +270,10 @@ func ValidateSealedBundle(bundleBytes []byte, expected ExpectedBundleBinding) (*
 		return nil, fmt.Errorf("sealed proof identity.agent_harness_id %q does not match expected %q", parsed.statement.Predicate.Identity.AgentHarnessID, expected.AgentHarnessID)
 	}
 
-	now := time.Now().UTC()
+	now := expected.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	if now.Sub(parsed.sealedAt) > DefaultMaxBundleAge {
 		return nil, fmt.Errorf("sealed proof sealed_at %s exceeds maximum age %s", parsed.sealedAt.Format(time.RFC3339), DefaultMaxBundleAge)
 	}
@@ -284,20 +287,40 @@ func ValidateSealedBundle(bundleBytes []byte, expected ExpectedBundleBinding) (*
 	hw := parsed.statement.Predicate.Hardware
 	var signingKey *ecdsa.PublicKey
 
+	if expected.RootPublicKey != nil {
+		rootSPKI, err := validateP256PublicKey(expected.RootPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("expected root public key: %w", err)
+		}
+		if SPKIFingerprint(rootSPKI) != hw.RootKeyFingerprint {
+			return nil, errors.New("sealed proof hardware.root_key_fingerprint does not match enrolled workstation root key")
+		}
+	}
+
 	switch hw.AttestationFormat {
 	case AttestationFormatAppleSE:
-		sessionPub, err := validateAppleSEDelegationStructure(
-			hw.SessionDelegation,
-			parsed.statement.Predicate.Identity.DeviceID,
-			parsed.sealedAt,
-		)
+		var sessionPub *ecdsa.PublicKey
+		if expected.RootPublicKey != nil {
+			sessionPub, err = verifyAppleSEDelegation(
+				hw.SessionDelegation,
+				expected.RootPublicKey,
+				parsed.statement.Predicate.Identity.DeviceID,
+				parsed.sealedAt,
+			)
+		} else {
+			sessionPub, err = validateAppleSEDelegationStructure(
+				hw.SessionDelegation,
+				parsed.statement.Predicate.Identity.DeviceID,
+				parsed.sealedAt,
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
 		signingKey = sessionPub
 
 	case AttestationFormatLinuxTPM2:
-		if IsSimulatedTPMManufacturer(hw.TPM2Evidence.TPMManufacturer) {
+		if !expected.AllowSimulatedTPM && IsSimulatedTPMManufacturer(hw.TPM2Evidence.TPMManufacturer) {
 			return nil, fmt.Errorf("simulated TPM manufacturer %q is rejected", strings.Trim(hw.TPM2Evidence.TPMManufacturer, " \t\r\n\x00"))
 		}
 		skPub, skSPKI, err := ParsePublicKeyPEM(hw.TPM2Evidence.SigningPublicKeyPEM)
@@ -473,7 +496,7 @@ func parseAndValidateStructure(bundleBytes []byte) (*parsedBundle, error) {
 	}
 
 	// Container metadata checks.
-	if !imageDigestPattern.MatchString(pred.Container.ImageDigest) {
+	if strings.HasPrefix(pred.Container.ImageDigest, "-") || !imageDigestPattern.MatchString(pred.Container.ImageDigest) {
 		return nil, fmt.Errorf("predicate.container.image_digest %q must include a pinned @sha256 digest", pred.Container.ImageDigest)
 	}
 	if pred.Container.Platform != "linux/arm64" && pred.Container.Platform != "linux/amd64" {

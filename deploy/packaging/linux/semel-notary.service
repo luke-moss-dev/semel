@@ -7,9 +7,8 @@ Wants=dev-tpmrm0.device
 [Service]
 Type=simple
 User=semel-notary
-Group=semel-notary
+Group=semel
 SupplementaryGroups=tss
-SupplementaryGroups=semel
 ExecStart=/usr/local/bin/semel-notary-linux --socket /run/semel/notary.sock --state /var/lib/semel-notary/state.json --tpm-device /dev/tpmrm0 --socket-mode 0660 --socket-group semel
 Restart=on-failure
 RestartSec=2s

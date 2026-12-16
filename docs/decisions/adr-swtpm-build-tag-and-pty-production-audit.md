@@ -1,0 +1,3 @@
+# Isolate swtpm Behind Build Tags and Audit Production Linux Notary Over a Raw PTY
+
+Production Linux hardware notary binaries must never embed TPM simulator drivers or accept software-backed keys. Commit `14f93f53` gates all `swtpm` transport code behind the `//go:build semel_ci_swtpm` build tag, keeping default builds bound exclusively to `/dev/tpmrm0`. Because `swtpm` often reports manufacturer `IBM ` with vendor string `SW   TPM`, the notary checks both `TPM_PT_MANUFACTURER` and `TPM_PT_VENDOR_STRING_1..4`. Security tests bridge `swtpm` through a raw-mode Linux PTY slave to the unmodified production binary and confirm `go tool nm` finds zero `swtpm` symbols. This trade-off adds PTY test plumbing to enforce hardware-only TPM signing at both compile time and runtime.

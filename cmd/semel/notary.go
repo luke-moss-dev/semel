@@ -37,7 +37,7 @@ func (a *appContext) notaryClient() notaryipc.Client {
 	)
 }
 
-func mapNotaryError(err error, fallbackRequestID, goos string) *clierr.Error {
+func mapNotaryError(err error, fallbackRequestID, goos string, interactive bool) *clierr.Error {
 	if err == nil {
 		return nil
 	}
@@ -67,7 +67,7 @@ func mapNotaryError(err error, fallbackRequestID, goos string) *clierr.Error {
 			Cause:           rpcErr,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if interactive && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return clierr.New(
 			clierr.CodeNotaryAuthCancelled,
 			fmt.Sprintf("hardware authentication timed out or was cancelled: %v", err),
@@ -167,7 +167,8 @@ func newUnlockCommand(app *appContext) *cobra.Command {
 				TTLSeconds: int(ttl / time.Second),
 			})
 			if err != nil {
-				mapped := mapNotaryError(err, app.requestID, app.currentGOOS())
+				goos := app.currentGOOS()
+				mapped := mapNotaryError(err, app.requestID, goos, goos == "darwin")
 				logOnboardingEvent(app, runlog.OnboardingRecord{
 					RequestID: app.requestID,
 					Action:    "unlock",
@@ -210,7 +211,7 @@ func newLockCommand(app *appContext) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := app.notaryClient().LockSession(notaryipc.WithRequestID(cmd.Context(), app.requestID))
 			if err != nil {
-				return mapNotaryError(err, app.requestID, app.currentGOOS())
+				return mapNotaryError(err, app.requestID, app.currentGOOS(), false)
 			}
 			return app.ui.RenderLock(cliui.LockInfo{
 				Locked:           res.Locked,
@@ -273,7 +274,7 @@ func newStatusCommand(app *appContext) *cobra.Command {
 
 			notaryStatus, nerr := app.notaryClient().GetStatus(notaryipc.WithRequestID(ctx, app.requestID))
 			if nerr != nil {
-				mapped := mapNotaryError(nerr, app.requestID, app.currentGOOS())
+				mapped := mapNotaryError(nerr, app.requestID, app.currentGOOS(), false)
 				if mapped.Code == clierr.CodeNotaryUnreachable {
 					info.NotaryState = "unreachable"
 				} else {
@@ -302,6 +303,9 @@ func newStatusCommand(app *appContext) *cobra.Command {
 			case notaryipc.SessionStateTPMLockout:
 				info.NotaryErrorCode = clierr.CodeNotaryAuthLockout
 				info.NotaryRemediation = defaultRemediationForNotaryCode(clierr.CodeNotaryAuthLockout, app.currentGOOS())
+			case notaryipc.SessionStateError:
+				info.NotaryErrorCode = clierr.CodeNotaryInvalidRequest
+				info.NotaryRemediation = "Re-export with `semel identity export --force-reprovision` to repair the local hardware identity and re-enroll it."
 			}
 			return app.ui.RenderStatus(info)
 		},
@@ -324,6 +328,8 @@ func describeNotaryState(st *notaryipc.GetStatusResult) string {
 		return "TPM key handle invalidated by Clear-TPM (prior device identity is dead; run `semel identity export --force-reprovision`)"
 	case notaryipc.SessionStateTPMLockout:
 		return "TPM dictionary-attack lockout active (TPM_RC_LOCKOUT)"
+	case notaryipc.SessionStateError:
+		return "hardware identity metadata and hardware key are out of sync (run `semel identity export --force-reprovision`)"
 	default:
 		return st.SessionState
 	}
@@ -361,7 +367,7 @@ func newIdentityCommand(app *appContext) *cobra.Command {
 				ForceReprovision: forceReprovision,
 			})
 			if err != nil {
-				mapped := mapNotaryError(err, app.requestID, app.currentGOOS())
+				mapped := mapNotaryError(err, app.requestID, app.currentGOOS(), false)
 				logOnboardingEvent(app, runlog.OnboardingRecord{
 					RequestID: app.requestID,
 					Action:    "identity_export",

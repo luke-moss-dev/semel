@@ -227,19 +227,26 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 		raw := makeMacOSQuoteJSON(t, rootPriv, sessionPriv, nonce, QuotePurposeDeviceEnrollment, "", now)
 		// Inject `"ci_spec_hash":""` into outer JSON.
 		injected := strings.Replace(string(raw), `"purpose":"device_enrollment"`, `"purpose":"device_enrollment","ci_spec_hash":""`, 1)
-		if _, err := VerifyHardwareQuote([]byte(injected), &rootPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote([]byte(injected), &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected explicit empty ci_spec_hash on device_enrollment to fail")
 		}
 	})
 
 	t.Run("macos_forged_signature_and_nonce_mismatch", func(t *testing.T) {
 		raw := makeMacOSQuoteJSON(t, rootPriv, sessionPriv, nonce, QuotePurposeDeviceEnrollment, "", now)
-		if _, err := VerifyHardwareQuote(raw, &attackerPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(raw, &attackerPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected wrong root key to fail")
 		}
 		wrongNonce := bytes.Repeat([]byte{0x99}, 32)
 		if _, err := VerifyHardwareQuote(raw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: wrongNonce}); err == nil {
 			t.Fatalf("expected nonce mismatch to fail")
+		}
+		// Empty or out-of-range ExpectedNonce must fail closed even on a valid quote.
+		if _, err := VerifyHardwareQuote(raw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+			t.Fatalf("expected empty ExpectedNonce to fail closed")
+		}
+		if _, err := VerifyHardwareQuote(raw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: []byte("too-short")}); err == nil {
+			t.Fatalf("expected short ExpectedNonce (<16 bytes) to fail closed")
 		}
 	})
 
@@ -249,7 +256,7 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 		_ = json.Unmarshal(raw, &q)
 		q.TPMPCRValues["0"] = strings.Repeat("0", 64)
 		tampered, _ := json.Marshal(q)
-		if _, err := VerifyHardwareQuote(tampered, &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(tampered, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected tampered PCR value to fail digest check")
 		}
 	})
@@ -275,7 +282,7 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 			TPMPCRValues:       map[string]string{"0": hex.EncodeToString(p0[:])},
 		}
 		raw, _ := json.Marshal(q)
-		if _, err := VerifyHardwareQuote(raw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(raw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected wrong QualifyingData extraData to fail")
 		}
 	})
@@ -368,7 +375,7 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 		forgedSig := q
 		forgedSig.SignatureB64 = base64.StdEncoding.EncodeToString(mustSignECDSA(t, attackerPriv, payloadBytes))
 		forgedSigRaw, _ := json.Marshal(forgedSig)
-		if _, err := VerifyHardwareQuote(forgedSigRaw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(forgedSigRaw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected forged macOS quote signature under valid delegation to fail")
 		}
 
@@ -394,7 +401,7 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 				tampered.QuotePayloadB64 = base64.StdEncoding.EncodeToString(innerRaw)
 				tampered.SignatureB64 = base64.StdEncoding.EncodeToString(mustSignECDSA(t, sessionPriv, innerRaw))
 				tamperedRaw, _ := json.Marshal(tampered)
-				if _, err := VerifyHardwareQuote(tamperedRaw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+				if _, err := VerifyHardwareQuote(tamperedRaw, &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 					t.Fatalf("expected inner-vs-outer %s mismatch to fail", tc.name)
 				}
 			})
@@ -408,14 +415,14 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 		attestBytes, _ := base64.StdEncoding.DecodeString(q.QuotePayloadB64)
 
 		// Wrong AK trusted key.
-		if _, err := VerifyHardwareQuote(raw, &attackerPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(raw, &attackerPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected wrong AK trusted key to fail")
 		}
 		// Forged Linux quote signature.
 		forged := q
 		forged.SignatureB64 = base64.StdEncoding.EncodeToString(mustSignECDSA(t, attackerPriv, attestBytes))
 		forgedRaw, _ := json.Marshal(forged)
-		if _, err := VerifyHardwareQuote(forgedRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(forgedRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected forged Linux quote signature to fail")
 		}
 
@@ -473,8 +480,9 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 		}
 		multiRaw, _ := json.Marshal(multiQuote)
 		vq, err := VerifyHardwareQuote(multiRaw, &akPriv.PublicKey, QuoteVerifyOptions{
-			Now:          now,
-			ExpectedPCRs: []int{0, 7},
+			Now:           now,
+			ExpectedNonce: nonce,
+			ExpectedPCRs:  []int{0, 7},
 		})
 		if err != nil {
 			t.Fatalf("expected multi-selection PCR order [7, 0] to verify, got: %v", err)
@@ -485,59 +493,59 @@ func TestVerifyHardwareQuoteRejections(t *testing.T) {
 	})
 
 	t.Run("freshness_expected_options_size_null_case_and_nil_key_safety", func(t *testing.T) {
-		// Stale quote fails even when QuoteVerifyOptions is zero (fail-closed default Now/MaxAge/MaxFutureSkew).
+		// Stale quote fails when Now/MaxAge/MaxFutureSkew default fail-closed.
 		staleTime := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
 		staleRaw := makeMacOSQuoteJSON(t, rootPriv, sessionPriv, nonce, QuotePurposeDeviceEnrollment, "", staleTime)
-		if _, err := VerifyHardwareQuote(staleRaw, &rootPriv.PublicKey, QuoteVerifyOptions{}); err == nil {
-			t.Fatalf("expected zero QuoteVerifyOptions to reject stale quote fail-closed")
+		if _, err := VerifyHardwareQuote(staleRaw, &rootPriv.PublicKey, QuoteVerifyOptions{ExpectedNonce: nonce}); err == nil {
+			t.Fatalf("expected default QuoteVerifyOptions to reject stale quote fail-closed")
 		}
 
 		// Future quote (>60s) fails.
 		freshRaw := makeLinuxTPMQuoteJSON(t, akPriv, nonce, QuotePurposeTier1BLease, testSpecHash, []int{0, 7}, now)
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now.Add(-61 * time.Second)}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now.Add(-61 * time.Second), ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected future quote (>60s) to fail")
 		}
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now.Add(24*time.Hour + time.Second)}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now.Add(24*time.Hour + time.Second), ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected stale quote (>24h) to fail")
 		}
 
 		// Mismatched ExpectedPurpose, ExpectedCISpecHash, ExpectedDeviceID, ExpectedPCRs.
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedPurpose: QuotePurposeDeviceEnrollment}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce, ExpectedPurpose: QuotePurposeDeviceEnrollment}); err == nil {
 			t.Fatalf("expected ExpectedPurpose mismatch to fail")
 		}
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedCISpecHash: "sha256:" + strings.Repeat("1", 64)}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce, ExpectedCISpecHash: "sha256:" + strings.Repeat("1", 64)}); err == nil {
 			t.Fatalf("expected ExpectedCISpecHash mismatch to fail")
 		}
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedDeviceID: "dev_019b1234-5678-7000-8000-000000000099"}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce, ExpectedDeviceID: "dev_019b1234-5678-7000-8000-000000000099"}); err == nil {
 			t.Fatalf("expected ExpectedDeviceID mismatch to fail")
 		}
-		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedPCRs: []int{0, 1}}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce, ExpectedPCRs: []int{0, 1}}); err == nil {
 			t.Fatalf("expected ExpectedPCRs mismatch to fail")
 		}
 
 		// Oversized quote (> 65536 bytes) rejected.
-		if _, err := VerifyHardwareQuote(bytes.Repeat([]byte(" "), MaxQuoteBytes+1), &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(bytes.Repeat([]byte(" "), MaxQuoteBytes+1), &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected oversized quote >65536B to fail")
 		}
 
 		// Case-variant and null cross-platform fields rejected.
 		upperSpec := strings.Replace(string(freshRaw), `"ci_spec_hash"`, `"CI_SPEC_HASH"`, 1)
-		if _, err := VerifyHardwareQuote([]byte(upperSpec), &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote([]byte(upperSpec), &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected case-variant CI_SPEC_HASH to fail")
 		}
 		nullDelOnLinux := strings.Replace(string(freshRaw), `"hardware_backend":"linux_tpm2"`, `"hardware_backend":"linux_tpm2","session_delegation":null`, 1)
-		if _, err := VerifyHardwareQuote([]byte(nullDelOnLinux), &akPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote([]byte(nullDelOnLinux), &akPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected session_delegation:null on Linux quote to fail")
 		}
 		macEnrollRaw := makeMacOSQuoteJSON(t, rootPriv, sessionPriv, nonce, QuotePurposeDeviceEnrollment, "", now)
 		nullPCROnMac := strings.Replace(string(macEnrollRaw), `"hardware_backend":"apple_secure_enclave"`, `"hardware_backend":"apple_secure_enclave","tpm_pcr_values":null`, 1)
-		if _, err := VerifyHardwareQuote([]byte(nullPCROnMac), &rootPriv.PublicKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote([]byte(nullPCROnMac), &rootPriv.PublicKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected tpm_pcr_values:null on macOS quote to fail")
 		}
 
 		// Nil-coordinate public key returns error without panicking.
 		badKey := &ecdsa.PublicKey{Curve: elliptic.P256()}
-		if _, err := VerifyHardwareQuote(freshRaw, badKey, QuoteVerifyOptions{Now: now}); err == nil {
+		if _, err := VerifyHardwareQuote(freshRaw, badKey, QuoteVerifyOptions{Now: now, ExpectedNonce: nonce}); err == nil {
 			t.Fatalf("expected uninitialized P-256 public key with nil X/Y to return error")
 		}
 	})

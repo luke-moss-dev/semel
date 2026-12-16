@@ -1,0 +1,3 @@
+# Materialize apple/container Workspace Snapshots Through a Short-Lived Tar Loader Container
+
+Hermetic execution forbids mounting host working trees into containers through VirtioFS, so snapshots must live in container-local Linux storage. In `apple/container` 1.7.1, `container copy` rejects standard input and stopped containers. Commit `ff6739fb` creates an ephemeral EXT4 volume and streams an uncompressed POSIX tar archive through a short-lived loader container running `/bin/sh` and `tar -xf -`. The driver removes that loader container before running the target command. This trade-off eliminates host-edit races and VirtioFS drift, while requiring `/bin/sh` and `tar` in the target image until a dedicated helper image ships.

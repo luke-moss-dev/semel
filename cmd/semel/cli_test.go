@@ -3,10 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +23,7 @@ import (
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
 	"github.com/luke-moss-dev/semel/internal/cliui"
+	"github.com/luke-moss-dev/semel/pkg/attest"
 	"github.com/luke-moss-dev/semel/pkg/notaryipc"
 	"github.com/luke-moss-dev/semel/pkg/sandbox"
 )
@@ -101,8 +111,141 @@ func (r *stubRuntime) RunSnapshot(_ context.Context, snap *sandbox.SnapshotStrea
 
 func boolRef(v bool) *bool { return &v }
 
+func buildValidTestDSSEEnvelope(deviceID string, p notaryipc.SignProofBundleParams, rootPriv *ecdsa.PrivateKey, linuxMode bool) notaryipc.DSSEEnvelope {
+	if rootPriv == nil {
+		var err error
+		rootPriv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+	}
+	rootSPKI, err := x509.MarshalPKIXPublicKey(&rootPriv.PublicKey)
+	if err != nil {
+		panic(err)
+	}
+	rootFP := notaryipc.SPKIFingerprint(rootSPKI)
+	rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rootSPKI}))
+
+	in := p.StatementInput
+	digestKey := "gitTree"
+	if in.TreeHashAlgorithm == "git-sha256" {
+		digestKey = "gitTreeSha256"
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	startedAt := in.ExecutionStartedAt
+	finishedAt := in.ExecutionFinishedAt
+	if startedAt == "" {
+		startedAt = now.Add(-10 * time.Second).Format(time.RFC3339)
+	}
+	if finishedAt == "" {
+		finishedAt = now.Add(-1 * time.Second).Format(time.RFC3339)
+	}
+
+	var hw notaryipc.HardwareEvidence
+	var signingPriv *ecdsa.PrivateKey
+	if linuxMode {
+		signingPriv = rootPriv
+		hw = notaryipc.HardwareEvidence{
+			AttestationFormat:  notaryipc.AttestationFormatLinuxTPM2,
+			RootKeyFingerprint: rootFP,
+			KeyAlgorithm:       notaryipc.KeyAlgorithmES256,
+			TPM2Evidence: &notaryipc.LinuxTPM2Evidence{
+				SigningPublicKeyPEM: rootPEM,
+				TPMManufacturer:     "IFX ",
+				FirmwareVersion:     "7.85.0.0",
+			},
+		}
+	} else {
+		sessionPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		signingPriv = sessionPriv
+		sessSPKI, _ := x509.MarshalPKIXPublicKey(&sessionPriv.PublicKey)
+		sessPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: sessSPKI}))
+		sessionID := "ses_019b1234-5678-7000-8000-000000000020"
+		issuedAt := now.Add(-10 * time.Minute).Format(time.RFC3339)
+		expiresAt := now.Add(4*time.Hour - 10*time.Minute).Format(time.RFC3339)
+		delPayload := notaryipc.AppleSEDelegationPayload{
+			Domain:                 notaryipc.DelegationDomainV1,
+			DeviceID:               deviceID,
+			SessionID:              sessionID,
+			SessionPublicKeySHA256: notaryipc.SPKIFingerprint(sessSPKI),
+			IssuedAt:               issuedAt,
+			ExpiresAt:              expiresAt,
+			AuthMethod:             notaryipc.AuthMethodTouchID,
+		}
+		delBytes, _ := json.Marshal(delPayload)
+		delSum := sha256.Sum256(delBytes)
+		rootSig, _ := ecdsa.SignASN1(rand.Reader, rootPriv, delSum[:])
+		hw = notaryipc.HardwareEvidence{
+			AttestationFormat:  notaryipc.AttestationFormatAppleSE,
+			RootKeyFingerprint: rootFP,
+			KeyAlgorithm:       notaryipc.KeyAlgorithmES256,
+			SessionDelegation: &notaryipc.AppleSEDelegation{
+				SessionID:            sessionID,
+				SessionPublicKeyPEM:  sessPEM,
+				IssuedAt:             issuedAt,
+				ExpiresAt:            expiresAt,
+				AuthMethod:           notaryipc.AuthMethodTouchID,
+				DelegationPayloadB64: notaryipc.EncodeBase64(delBytes),
+				RootSignatureB64:     notaryipc.EncodeBase64(rootSig),
+			},
+		}
+	}
+
+	stmt := notaryipc.InTotoStatement{
+		Type: notaryipc.InTotoStatementTypeV1,
+		Subject: []notaryipc.Subject{
+			{
+				Name:   notaryipc.SubjectNameWorkspaceSnapshot,
+				Digest: map[string]string{digestKey: in.TreeSHA},
+			},
+		},
+		PredicateType: notaryipc.PredicateTypeHardwareExecutionV1,
+		Predicate: notaryipc.HardwareExecutionPredicate{
+			SchemaVersion: notaryipc.PredicateSchemaVersion1,
+			CISpecHash:    in.CISpecHash,
+			Container: notaryipc.ContainerMetadata{
+				ImageDigest:      in.ContainerDigest,
+				Platform:         in.ContainerPlatform,
+				RuntimeDriver:    in.RuntimeDriver,
+				SnapshotIsolated: true,
+			},
+			Execution: notaryipc.ExecutionMetadata{
+				SecretTier: in.SecretTier,
+				ExitCode:   0,
+				StartedAt:  startedAt,
+				FinishedAt: finishedAt,
+				SealedAt:   now.Format(time.RFC3339),
+			},
+			Identity: notaryipc.IdentityMetadata{
+				DeviceID:       deviceID,
+				HumanIdentity:  "unenrolled:" + deviceID,
+				AgentHarnessID: in.AgentHarnessID,
+			},
+			Hardware: hw,
+		},
+	}
+	stmtBytes, _ := json.Marshal(stmt)
+	pae := notaryipc.DSSEPAE(notaryipc.DSSEPayloadTypeInToto, stmtBytes)
+	paeSum := sha256.Sum256(pae)
+	dsseSig, _ := ecdsa.SignASN1(rand.Reader, signingPriv, paeSum[:])
+	return notaryipc.DSSEEnvelope{
+		PayloadType: notaryipc.DSSEPayloadTypeInToto,
+		Payload:     notaryipc.EncodeBase64(stmtBytes),
+		Signatures: []notaryipc.DSSESignature{
+			{
+				KeyID: rootFP,
+				Sig:   notaryipc.EncodeBase64(dsseSig),
+			},
+		},
+	}
+}
+
 func newActiveNotaryStub() *fakeNotaryClient {
 	deviceID := "dev_019b1234-5678-7000-8000-000000000010"
+	rootPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	return &fakeNotaryClient{
 		statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
 			return &notaryipc.GetStatusResult{
@@ -114,8 +257,12 @@ func newActiveNotaryStub() *fakeNotaryClient {
 				AuthMethod:      notaryipc.AuthMethodTouchID,
 			}, nil
 		},
-		signFn: func(_ context.Context, _ notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
-			return &notaryipc.SignProofBundleResult{SigningDurationMs: 11, SessionReused: true}, nil
+		signFn: func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+			return &notaryipc.SignProofBundleResult{
+				DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, rootPriv, false),
+				SigningDurationMs: 11,
+				SessionReused:     true,
+			}, nil
 		},
 	}
 }
@@ -172,7 +319,7 @@ func TestCLIRunSuccessFailureAndLocalTimingLog(t *testing.T) {
 		}
 
 		code := Execute(context.Background(), []string{
-			"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "go", "test", "./...",
+			"run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--", "go", "test", "./...",
 		}, deps)
 		if code != 0 {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
@@ -424,8 +571,9 @@ func TestCLIEnvOverridesAndStatusJSON(t *testing.T) {
 
 	// 1. In --json mode, stdout receives structured RunSummary JSON (carrying fallback_notice),
 	// while stderr receives container output without plain-text notice clutter.
+	repoDir := t.TempDir()
 	code := Execute(context.Background(), []string{
-		"--json", "run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		"--json", "run", "--repo", repoDir, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
 	}, deps)
 	if code != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
@@ -451,7 +599,7 @@ func TestCLIEnvOverridesAndStatusJSON(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(context.Background(), []string{
-		"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		"run", "--repo", repoDir, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
 	}, deps)
 	if code != 0 {
 		t.Fatalf("expected non-JSON exit 0, got %d (stderr=%s)", code, stderr.String())
@@ -552,7 +700,7 @@ func TestCLIConcurrencySlotContentionDurationOverflowAndNoArgs(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(context.Background(), []string{
-		"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		"run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
 	}, deps)
 	if code != 0 {
 		t.Fatalf("expected exit 0 after slot release, got %d (stderr=%s)", code, stderr.String())
@@ -856,8 +1004,12 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 			unlockFn: func(_ context.Context, _ notaryipc.UnlockSessionParams) (*notaryipc.UnlockSessionResult, error) {
 				return &notaryipc.UnlockSessionResult{DeviceID: deviceID, SessionState: notaryipc.SessionStateActive, AuthMethod: notaryipc.AuthMethodTouchID, UnlockDurationMs: 220}, nil
 			},
-			signFn: func(_ context.Context, _ notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
-				return &notaryipc.SignProofBundleResult{SigningDurationMs: 18, SessionReused: false}, nil
+			signFn: func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+				return &notaryipc.SignProofBundleResult{
+					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, nil, false),
+					SigningDurationMs: 18,
+					SessionReused:     false,
+				}, nil
 			},
 		}
 
@@ -877,7 +1029,7 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 			LogPath:        logPath,
 		}
 
-		code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps)
+		code := Execute(context.Background(), []string{"run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps)
 		if code != 0 {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
@@ -952,7 +1104,11 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 				if signAttempt == 1 {
 					return nil, &notaryipc.RPCError{Code: notaryipc.CodeSessionLocked, Message: "session expired mid-run", FallbackAllowed: true}
 				}
-				return &notaryipc.SignProofBundleResult{SigningDurationMs: 12, SessionReused: true}, nil
+				return &notaryipc.SignProofBundleResult{
+					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, nil, false),
+					SigningDurationMs: 12,
+					SessionReused:     true,
+				}, nil
 			},
 		}
 
@@ -973,7 +1129,7 @@ func TestCLIRunMacOSPreRunUnlockAndMidRunExpiryRecovery(t *testing.T) {
 			LogPath:        logPath,
 		}
 
-		code := Execute(context.Background(), []string{"run", "--image", pinnedImg, "--spec-hash", specHash, "--harness", "codex-cli", "--", "true"}, deps)
+		code := Execute(context.Background(), []string{"run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--harness", "codex-cli", "--", "true"}, deps)
 		if code != 0 {
 			t.Fatalf("expected exit 0 after mid-run reauth, got %d (stderr=%s)", code, stderr.String())
 		}
@@ -1405,7 +1561,11 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 				if p.StatementInput.RuntimeDriver != "linux-docker" || p.StatementInput.ExitCode != 0 {
 					t.Fatalf("unexpected sign params: %+v", p.StatementInput)
 				}
-				return &notaryipc.SignProofBundleResult{SigningDurationMs: 9, SessionReused: false}, nil
+				return &notaryipc.SignProofBundleResult{
+					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, nil, true),
+					SigningDurationMs: 9,
+					SessionReused:     false,
+				}, nil
 			},
 		}
 
@@ -1424,7 +1584,7 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
 		}
 
-		if code := Execute(context.Background(), []string{"--json", "run", "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 0 {
+		if code := Execute(context.Background(), []string{"--json", "run", "--repo", t.TempDir(), "--image", pinnedImg, "--spec-hash", specHash, "--", "true"}, deps); code != 0 {
 			t.Fatalf("expected Linux passing run to exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
 		if fake.unlockCalls != 1 || fake.signCalls != 1 {
@@ -1577,4 +1737,324 @@ func TestLinuxNotaryCommandsAndRunHooks(t *testing.T) {
 			t.Fatalf("unexpected status payload without runtime: %+v", st)
 		}
 	})
+}
+
+func TestCLIProofPersistenceOfflineVerifySuppressionAndGitConfigImmunity(t *testing.T) {
+	pinnedImg := "ghcr.io/acme/ci@sha256:" + strings.Repeat("a", 64)
+	specHash := "sha256:" + strings.Repeat("b", 64)
+	treeSHA := "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	deviceID := "dev_019b1234-5678-7000-8000-000000000077"
+
+	rootPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	makeNotary := func(linux bool) *fakeNotaryClient {
+		return &fakeNotaryClient{
+			statusFn: func(_ context.Context) (*notaryipc.GetStatusResult, error) {
+				if linux {
+					return &notaryipc.GetStatusResult{
+						Platform:        "linux",
+						HardwareBackend: notaryipc.BackendLinuxTPM2,
+						DeviceID:        deviceID,
+						KeyProvisioned:  true,
+						SessionState:    notaryipc.SessionStateHardwareReady,
+						AuthMethod:      notaryipc.AuthMethodTPMHardware,
+					}, nil
+				}
+				return &notaryipc.GetStatusResult{
+					Platform:        "darwin",
+					HardwareBackend: notaryipc.BackendAppleSecureEnclave,
+					DeviceID:        deviceID,
+					KeyProvisioned:  true,
+					SessionState:    notaryipc.SessionStateActive,
+					AuthMethod:      notaryipc.AuthMethodTouchID,
+				}, nil
+			},
+			signFn: func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+				return &notaryipc.SignProofBundleResult{
+					DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, p, rootPriv, linux),
+					SigningDurationMs: 14,
+					SessionReused:     true,
+				}, nil
+			},
+		}
+	}
+
+	makeRT := func(exitCode int) *stubRuntime {
+		return &stubRuntime{
+			kind:   sandbox.RuntimeAppleContainer,
+			health: sandbox.RuntimeHealth{Driver: sandbox.RuntimeAppleContainer, Running: true, ProbeDurationMs: 6},
+			execRes: &sandbox.ExecResult{
+				ExitCode:            exitCode,
+				TreeSHA:             treeSHA,
+				HashAlgorithm:       sandbox.HashAlgorithmGitSHA1,
+				SnapshotBytes:       1024,
+				SnapshotFiles:       4,
+				StartedAt:           time.Now().UTC().Add(-12 * time.Second),
+				FinishedAt:          time.Now().UTC().Add(-2 * time.Second),
+				SnapshotDurationMs:  15,
+				ContainerDurationMs: 210,
+				PlatformExecuted:    "linux/arm64",
+				RuntimeDriver:       sandbox.RuntimeAppleContainer,
+			},
+		}
+	}
+
+	t.Run("default_path_resolves_git_toplevel_from_subdir_and_ignores_spoofed_git_config", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init", "-q")
+		// Spoof git config identity to confirm Proof Bundle ignores it.
+		runGit("config", "user.name", "Spoofed Admin")
+		runGit("config", "user.email", "ceo@example.com")
+		subDir := filepath.Join(repoDir, "services", "api")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		logPath := filepath.Join(t.TempDir(), "semel.jsonl")
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          stubProbe{goos: "darwin", goarch: "arm64", macVer: "27.2.1", bins: map[string]string{"container": "1.7.1"}},
+			Snapshotter:    stubSnapshotter{digest: sandbox.SnapshotDigest{TreeSHA: treeSHA, HashAlgorithm: sandbox.HashAlgorithmGitSHA1}},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil },
+			Notary:         makeNotary(false),
+			LockDir:        t.TempDir(),
+			LogPath:        logPath,
+		}
+
+		code := Execute(context.Background(), []string{
+			"--json", "run", "--repo", subDir, "--image", pinnedImg, "--spec-hash", specHash, "--", "go", "test", "./...",
+		}, deps)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
+		}
+
+		var summary cliui.RunSummary
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &summary); err != nil {
+			t.Fatalf("unmarshal RunSummary: %v", err)
+		}
+		wantRepoTop, _ := filepath.EvalSymlinks(repoDir)
+		wantPath := filepath.Join(wantRepoTop, ".semel", "proofs", treeSHA+".dsse.json")
+		gotResolved, _ := filepath.EvalSymlinks(summary.ProofPath)
+		if gotResolved != wantPath {
+			t.Fatalf("expected proof persisted at %q, got %q (raw %q)", wantPath, gotResolved, summary.ProofPath)
+		}
+
+		fi, err := os.Lstat(summary.ProofPath)
+		if err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("expected 0644 proof bundle file, got info=%v err=%v", fi, err)
+		}
+		bundleBytes, err := os.ReadFile(summary.ProofPath)
+		if err != nil {
+			t.Fatalf("ReadFile proof bundle: %v", err)
+		}
+		verified, err := attest.VerifyOffline(bundleBytes, &rootPriv.PublicKey, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("VerifyOffline on persisted CLI bundle failed: %v", err)
+		}
+		if verified.Statement.Predicate.Identity.HumanIdentity != "unenrolled:"+deviceID {
+			t.Fatalf("expected notary-owned human_identity ignoring git config, got %q", verified.Statement.Predicate.Identity.HumanIdentity)
+		}
+		if verified.TreeSHA != treeSHA || verified.Statement.Predicate.CISpecHash != specHash {
+			t.Fatalf("unexpected verified bundle fields: tree=%s spec=%s", verified.TreeSHA, verified.Statement.Predicate.CISpecHash)
+		}
+
+		// Verify semel.jsonl permissions (0600) and overhead timing fields.
+		logInfo, err := os.Lstat(logPath)
+		if err != nil || logInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 semel.jsonl, got info=%v err=%v", logInfo, err)
+		}
+		rawLog, _ := os.ReadFile(logPath)
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(rawLog), &rec); err != nil {
+			t.Fatalf("unmarshal semel.jsonl: %v", err)
+		}
+		if rec["snapshot_ms"] != float64(15) || rec["container_ms"] != float64(210) ||
+			rec["sign_ms"] != float64(14) || rec["runtime"] != "apple-container" ||
+			rec["session_reused"] != true || !strings.HasPrefix(rec["request_id"].(string), "req_") {
+			t.Fatalf("missing or wrong local timing fields in semel.jsonl: %v", rec)
+		}
+	})
+
+	t.Run("custom_output_path_and_nonzero_suppression", func(t *testing.T) {
+		customOut := filepath.Join(t.TempDir(), "custom", "bundle.dsse.json")
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          stubProbe{goos: "darwin", goarch: "arm64", macVer: "27.2.1", bins: map[string]string{"container": "1.7.1"}},
+			Snapshotter:    stubSnapshotter{},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil },
+			Notary:         makeNotary(false),
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+		if code := Execute(context.Background(), []string{
+			"--json", "run", "--repo", t.TempDir(), "--output", customOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 0 {
+			t.Fatalf("expected exit 0 for --output run, got %d (stderr=%s)", code, stderr.String())
+		}
+		var summary cliui.RunSummary
+		_ = json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &summary)
+		if summary.ProofPath != customOut {
+			t.Fatalf("expected ProofPath=%q, got %q", customOut, summary.ProofPath)
+		}
+		if _, err := os.Stat(customOut); err != nil {
+			t.Fatalf("expected custom output file at %q: %v", customOut, err)
+		}
+
+		// Non-zero container exit writes zero proof file and exits 1.
+		failOut := filepath.Join(t.TempDir(), "should-not-exist.dsse.json")
+		stdout.Reset()
+		stderr.Reset()
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(1), nil }
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", t.TempDir(), "--output", failOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "false",
+		}, deps); code != 1 {
+			t.Fatalf("expected exit 1 on failed container, got %d", code)
+		}
+		if _, err := os.Stat(failOut); !os.IsNotExist(err) {
+			t.Fatalf("expected zero proof bundle written on exit 1, got err=%v", err)
+		}
+	})
+
+	t.Run("invalid_envelope_and_symlink_or_dir_output_fail_with_exit_2", func(t *testing.T) {
+		outTarget := filepath.Join(t.TempDir(), "bad.dsse.json")
+		badNotary := makeNotary(false)
+		badNotary.signFn = func(_ context.Context, _ notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+			return &notaryipc.SignProofBundleResult{
+				DSSEEnvelope: notaryipc.DSSEEnvelope{
+					PayloadType: "application/octet-stream",
+					Payload:     "e30=",
+					Signatures:  []notaryipc.DSSESignature{{KeyID: "sha256:" + strings.Repeat("0", 64), Sig: "AAAA"}},
+				},
+			}, nil
+		}
+		var stdout, stderr bytes.Buffer
+		deps := Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+			Getenv:         func(string) string { return "" },
+			Probe:          stubProbe{goos: "darwin", goarch: "arm64", macVer: "27.2.1", bins: map[string]string{"container": "1.7.1"}},
+			Snapshotter:    stubSnapshotter{},
+			NewRuntime:     func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil },
+			Notary:         badNotary,
+			LockDir:        t.TempDir(),
+			LogPath:        filepath.Join(t.TempDir(), "semel.jsonl"),
+		}
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", t.TempDir(), "--output", outTarget, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 2 {
+			t.Fatalf("expected exit 2 on invalid DSSE envelope, got %d", code)
+		}
+		var env clierr.Envelope
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeProofInvalid {
+			t.Fatalf("expected %s JSON stderr, got %q (err=%v)", clierr.CodeProofInvalid, stderr.String(), err)
+		}
+		if _, err := os.Stat(outTarget); !os.IsNotExist(err) {
+			t.Fatalf("expected zero file written on invalid envelope")
+		}
+
+		// Symlink leaf output fails in Step 1 BEFORE container starts with exit 2 and SEMEL_PROOF_WRITE_FAILED.
+		rtSym := makeRT(0)
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return rtSym, nil }
+		deps.Notary = makeNotary(false)
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim.txt")
+		_ = os.WriteFile(victim, []byte("keep"), 0o600)
+		symOut := filepath.Join(dir, "sym.dsse.json")
+		_ = os.Symlink(victim, symOut)
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", t.TempDir(), "--output", symOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 2 {
+			t.Fatalf("expected exit 2 on symlink --output, got %d", code)
+		}
+		if rtSym.called {
+			t.Fatalf("expected invalid --output to fail before container execution starts")
+		}
+		env = clierr.Envelope{}
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeProofWriteFailed {
+			t.Fatalf("expected %s JSON stderr, got %q (err=%v)", clierr.CodeProofWriteFailed, stderr.String(), err)
+		}
+		if got, _ := os.ReadFile(victim); string(got) != "keep" {
+			t.Fatalf("symlink target modified: %q", string(got))
+		}
+
+		// Mismatched-binding bundle from notary (valid DSSE signature, wrong ci_spec_hash) fails with exit 2 and writes zero file.
+		mismatchOut := filepath.Join(t.TempDir(), "mismatch.dsse.json")
+		mismatchNotary := makeNotary(false)
+		mismatchNotary.signFn = func(_ context.Context, p notaryipc.SignProofBundleParams) (*notaryipc.SignProofBundleResult, error) {
+			tampered := p
+			tampered.StatementInput.CISpecHash = "sha256:" + strings.Repeat("9", 64)
+			return &notaryipc.SignProofBundleResult{
+				DSSEEnvelope:      buildValidTestDSSEEnvelope(deviceID, tampered, rootPriv, false),
+				SigningDurationMs: 10,
+				SessionReused:     true,
+			}, nil
+		}
+		deps.NewRuntime = func(sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) { return makeRT(0), nil }
+		deps.Notary = mismatchNotary
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(context.Background(), []string{
+			"run", "--repo", t.TempDir(), "--output", mismatchOut, "--image", pinnedImg, "--spec-hash", specHash, "--", "true",
+		}, deps); code != 2 {
+			t.Fatalf("expected exit 2 on mismatched bundle binding, got %d", code)
+		}
+		env = clierr.Envelope{}
+		if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &env); err != nil || env.Code != clierr.CodeProofInvalid {
+			t.Fatalf("expected %s JSON stderr on mismatched binding, got %q (err=%v)", clierr.CodeProofInvalid, stderr.String(), err)
+		}
+		if _, err := os.Stat(mismatchOut); !os.IsNotExist(err) {
+			t.Fatalf("expected zero file written on mismatched bundle binding")
+		}
+	})
+}
+
+func TestCmdSemelZeroNetHTTPImports(t *testing.T) {
+	fset := token.NewFileSet()
+	for _, dir := range []string{".", "../../internal/clierr", "../../internal/cliui", "../../internal/runlog", "../../pkg/attest", "../../pkg/notaryipc", "../../pkg/sandbox"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			f, err := parser.ParseFile(fset, full, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("parse %s: %v", full, err)
+			}
+			for _, imp := range f.Imports {
+				p := strings.Trim(imp.Path.Value, `"`)
+				if p == "net/http" || strings.HasPrefix(p, "net/http/") {
+					t.Fatalf("workstation CLI/library file %s must not import %q (zero default network egress)", full, p)
+				}
+			}
+		}
+	}
 }

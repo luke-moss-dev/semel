@@ -511,6 +511,53 @@ func TestSnapshotTrackedDirectoryReplacedByRegularFileENOTDIR(t *testing.T) {
 	}
 }
 
+func TestSnapshotExcludesUntrackedDefaultProofsWithoutMutatingTreeSHA(t *testing.T) {
+	repo := initTestRepo(t, "sha1")
+	mustWriteFile(t, filepath.Join(repo, "app.go"), "package app\n", 0o644)
+	gitCmd(t, repo, "add", "-A")
+	gitCmd(t, repo, "commit", "-m", "init")
+
+	capture := func() (SnapshotDigest, map[string][]byte) {
+		stream, err := NewGitSnapshotter().Capture(context.Background(), repo, SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("Capture failed: %v", err)
+		}
+		_, contents, _ := drainTarEntries(t, stream.TarStream)
+		_ = stream.TarStream.Close()
+		digest, err := stream.Result()
+		if err != nil {
+			t.Fatalf("Result failed: %v", err)
+		}
+		return digest, contents
+	}
+
+	d1, _ := capture()
+
+	// Write a default local proof bundle under .semel/proofs/ with NO .gitignore entry.
+	proofFile := filepath.Join(repo, ".semel", "proofs", d1.TreeSHA+".dsse.json")
+	mustWriteFile(t, proofFile, `{"payloadType":"application/vnd.in-toto+json"}`, 0o644)
+
+	d2, contents2 := capture()
+	if d2.TreeSHA != d1.TreeSHA {
+		t.Fatalf("untracked .semel/proofs file mutated snapshot tree SHA: %s != %s", d2.TreeSHA, d1.TreeSHA)
+	}
+	if _, leaked := contents2[".semel/proofs/"+d1.TreeSHA+".dsse.json"]; leaked {
+		t.Fatalf("untracked .semel/proofs bundle leaked into snapshot tar")
+	}
+
+	// If a file under .semel/proofs/ IS explicitly tracked in Git, it must remain included.
+	trackedProof := filepath.Join(repo, ".semel", "proofs", "committed.txt")
+	mustWriteFile(t, trackedProof, "tracked\n", 0o644)
+	gitCmd(t, repo, "add", ".semel/proofs/committed.txt")
+	d3, contents3 := capture()
+	if d3.TreeSHA == d1.TreeSHA {
+		t.Fatalf("expected explicitly tracked .semel/proofs/committed.txt to update tree SHA")
+	}
+	if string(contents3[".semel/proofs/committed.txt"]) != "tracked\n" {
+		t.Fatalf("expected tracked .semel/proofs/committed.txt in snapshot tar")
+	}
+}
+
 func mustWriteFile(t *testing.T, p, content string, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

@@ -1,0 +1,202 @@
+name: Semel Release Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux-go-and-parity:
+    name: Linux Go Suite, Adversarial & ext4 Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install swtpm tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends swtpm swtpm-tools
+
+      - name: Run Go vet and full race test suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./internal/... ./pkg/... ./cmd/... ./tests/parity/... ./tests/adversarial/...
+
+      - name: Compute deterministic ext4 workspace snapshot hash
+        run: |
+          go run ./tests/parity/cmd/parity-hash | tee /tmp/parity-linux.json
+
+      - name: Upload Linux parity report
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-linux
+          path: /tmp/parity-linux.json
+          retention-days: 7
+
+  macos-go-swift-and-parity:
+    name: macOS Go Suite, Swift Notary, Adversarial & APFS Parity
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go vet and full race test suite
+        run: |
+          go vet ./...
+          go test -race -count=1 ./internal/... ./pkg/... ./cmd/... ./tests/parity/... ./tests/adversarial/...
+
+      - name: Run Swift SemelNotary tests and release build
+        run: |
+          swift test --package-path macos/SemelNotary
+          swift build --package-path macos/SemelNotary -c release
+
+      - name: Compute deterministic APFS workspace snapshot hash
+        run: |
+          go run ./tests/parity/cmd/parity-hash | tee /tmp/parity-macos.json
+
+      - name: Upload macOS parity report
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-macos
+          path: /tmp/parity-macos.json
+          retention-days: 7
+
+  parity-compare:
+    name: APFS vs ext4 Snapshot Parity Compare
+    runs-on: ubuntu-latest
+    needs: [linux-go-and-parity, macos-go-swift-and-parity]
+    steps:
+      - name: Download Linux parity report
+        uses: actions/download-artifact@v4
+        with:
+          name: parity-linux
+          path: /tmp/parity
+
+      - name: Download macOS parity report
+        uses: actions/download-artifact@v4
+        with:
+          name: parity-macos
+          path: /tmp/parity
+
+      - name: Assert byte-identical tree SHA and tar digest across APFS and ext4
+        run: |
+          python3 - <<'PY'
+          import json, sys
+
+          with open("/tmp/parity/parity-linux.json") as f:
+              linux = json.load(f)
+          with open("/tmp/parity/parity-macos.json") as f:
+              macos = json.load(f)
+
+          print("Linux ext4:", json.dumps(linux))
+          print("macOS APFS:", json.dumps(macos))
+
+          fields = ("tree_sha", "reference_git_tree_sha", "hash_algorithm", "tar_sha256", "file_count", "total_bytes")
+          mismatches = []
+          if linux.get("os") != "linux":
+              mismatches.append(f"linux report os expected 'linux', got {linux.get('os')!r}")
+          if macos.get("os") != "darwin":
+              mismatches.append(f"macos report os expected 'darwin', got {macos.get('os')!r}")
+          if not linux.get("tree_sha"):
+              mismatches.append("linux tree_sha is empty")
+          if not (isinstance(linux.get("file_count"), int) and linux["file_count"] > 0):
+              mismatches.append(f"linux file_count must be > 0, got {linux.get('file_count')!r}")
+          for key in fields:
+              if linux.get(key) != macos.get(key):
+                  mismatches.append(f"{key}: linux={linux.get(key)!r} != macos={macos.get(key)!r}")
+          if linux.get("tree_sha") != linux.get("reference_git_tree_sha"):
+              mismatches.append("linux tree_sha != reference_git_tree_sha")
+          if macos.get("tree_sha") != macos.get("reference_git_tree_sha"):
+              mismatches.append("macos tree_sha != reference_git_tree_sha")
+
+          if mismatches:
+              print("ERROR: APFS vs ext4 snapshot parity mismatch:", file=sys.stderr)
+              for m in mismatches:
+                  print(" -", m, file=sys.stderr)
+              sys.exit(1)
+
+          print("PASS: APFS and ext4 workspace snapshots match identically:", linux["tree_sha"])
+          PY
+
+  linux-swtpm-and-adversarial:
+    name: Linux TPM 2.0 swtpm, Production Rejection & Adversarial Gate
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install swtpm tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends swtpm swtpm-tools
+
+      - name: Run real swtpm TPM 2.0 integration and adversarial verification tests
+        run: |
+          go test -race -count=1 -tags semel_ci_swtpm -v ./cmd/semel-notary-linux/... ./tests/adversarial/...
+
+      - name: Build production Linux binaries and audit zero simulator symbols
+        run: |
+          GOOS=linux GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/semel ./cmd/semel
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/semel-notary-linux ./cmd/semel-notary-linux
+          for bin in /tmp/semel /tmp/semel-notary-linux; do
+            if go tool nm "$bin" | grep -i swtpm; then
+              echo "ERROR: production binary $bin contains simulator symbols"
+              exit 1
+            fi
+          done
+
+      - name: Verify production binary rejects simulated TPM over kernel device interface
+        run: |
+          go test -race -count=1 -v -run TestProductionBinary ./cmd/semel-notary-linux/...
+
+  release-gate:
+    name: Release Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - linux-go-and-parity
+      - macos-go-swift-and-parity
+      - parity-compare
+      - linux-swtpm-and-adversarial
+    steps:
+      - name: Enforce zero-failure release gate
+        env:
+          LINUX_RESULT: ${{ needs.linux-go-and-parity.result }}
+          MACOS_RESULT: ${{ needs.macos-go-swift-and-parity.result }}
+          PARITY_RESULT: ${{ needs.parity-compare.result }}
+          SWTPM_RESULT: ${{ needs.linux-swtpm-and-adversarial.result }}
+        run: |
+          echo "linux-go-and-parity:         ${LINUX_RESULT}"
+          echo "macos-go-swift-and-parity:   ${MACOS_RESULT}"
+          echo "parity-compare:              ${PARITY_RESULT}"
+          echo "linux-swtpm-and-adversarial: ${SWTPM_RESULT}"
+          for status in "${LINUX_RESULT}" "${MACOS_RESULT}" "${PARITY_RESULT}" "${SWTPM_RESULT}"; do
+            if [[ "${status}" != "success" ]]; then
+              echo "ERROR: release gate blocked because a required check did not succeed (${status})." >&2
+              exit 1
+            fi
+          done
+          echo "PASS: all release-gate security, parity, and hardware-notary checks succeeded."

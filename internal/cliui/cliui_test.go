@@ -258,11 +258,15 @@ func TestBoxBordersSymmetricAndAligned(t *testing.T) {
 		ContainerMs:    540,
 		SignMs:         14,
 		SessionReused:  true,
+		ProofPath:      "/tmp/repo/.semel/proofs/4b825dc642cb6eb9a060e54bf8d69288fbee4904.dsse.json",
 	})
 	summaryOut := buf.String()
 	assertSymmetricBox(t, "RenderRunSummary", summaryOut)
 	if !strings.Contains(summaryOut, "sign 14ms") || !strings.Contains(summaryOut, "session reused") {
 		t.Fatalf("expected signing timing and session reuse in TTY RunSummary, got:\n%s", summaryOut)
+	}
+	if !strings.Contains(summaryOut, "proof") || !strings.Contains(summaryOut, ".dsse.json") {
+		t.Fatalf("expected proof path row in TTY RunSummary, got:\n%s", summaryOut)
 	}
 
 	buf.Reset()

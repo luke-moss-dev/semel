@@ -391,6 +391,9 @@ func (s *GitSnapshotter) collectParentEntries(ctx context.Context, repoRoot stri
 		return nil, err
 	}
 
+	var trackedProofFiles map[string]struct{}
+	trackedProofLoaded := false
+
 	entries := make([]snapshotEntry, 0, len(paths))
 	for _, rel := range paths {
 		if _, isSubmod := topSubmods[rel]; isSubmod {
@@ -398,6 +401,21 @@ func (s *GitSnapshotter) collectParentEntries(ctx context.Context, repoRoot stri
 		}
 		if isInsideAnySubmodule(rel, topSubmods) {
 			continue
+		}
+		// Skip untracked proof bundles under .semel/proofs/ so writing default local proofs
+		// in repositories without .semel/ in .gitignore never mutates subsequent snapshot hashes,
+		// while still preserving explicitly tracked files if ever committed.
+		if strings.HasPrefix(rel, ".semel/proofs/") {
+			if !trackedProofLoaded {
+				trackedProofFiles, err = s.listTrackedPathsUnder(ctx, repoRoot, ".semel/proofs")
+				if err != nil {
+					return nil, err
+				}
+				trackedProofLoaded = true
+			}
+			if _, isTracked := trackedProofFiles[rel]; !isTracked {
+				continue
+			}
 		}
 		entry, ok, err := inspectWorkspacePath(repoRoot, repoRoot, rel, rel, true)
 		if err != nil {
@@ -408,6 +426,26 @@ func (s *GitSnapshotter) collectParentEntries(ctx context.Context, repoRoot stri
 		}
 	}
 	return entries, nil
+}
+
+func (s *GitSnapshotter) listTrackedPathsUnder(ctx context.Context, dir, prefix string) (map[string]struct{}, error) {
+	out, err := s.runGit(ctx, dir, "ls-files", "-z", "--cached", "--", prefix)
+	if err != nil {
+		return nil, clierr.New(
+			clierr.CodeSandboxSnapshotFailed,
+			fmt.Sprintf("unable to enumerate tracked paths under %s", prefix),
+			"Verify git can inspect the repository index.",
+		).WithCause(err)
+	}
+	res := make(map[string]struct{})
+	for _, raw := range bytes.Split(out, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		rel := path.Clean(filepath.ToSlash(string(raw)))
+		res[rel] = struct{}{}
+	}
+	return res, nil
 }
 
 func (s *GitSnapshotter) collectSubmoduleEntries(ctx context.Context, repoRoot string, submodules []submoduleInfo) ([]snapshotEntry, error) {

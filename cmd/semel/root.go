@@ -4,10 +4,12 @@ import (
 	"context"
 	"io"
 	"os"
+	"time"
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
 	"github.com/luke-moss-dev/semel/internal/cliui"
 	"github.com/luke-moss-dev/semel/internal/runlog"
+	"github.com/luke-moss-dev/semel/pkg/notaryipc"
 	"github.com/luke-moss-dev/semel/pkg/sandbox"
 	"github.com/spf13/cobra"
 )
@@ -22,6 +24,9 @@ type Deps struct {
 	Probe          sandbox.SystemProbe
 	Snapshotter    sandbox.Snapshotter
 	NewRuntime     func(kind sandbox.RuntimeKind) (sandbox.ContainerRuntime, error)
+	Notary         notaryipc.Client
+	Clock          func() time.Time
+	UnlockTimeout  time.Duration
 	LockDir        string
 	LogPath        string
 }
@@ -39,6 +44,9 @@ func DefaultDeps() Deps {
 		NewRuntime: func(kind sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) {
 			return sandbox.NewRuntime(kind, runner, probe)
 		},
+		Notary:        notaryipc.NewDefaultClient(),
+		Clock:         time.Now,
+		UnlockTimeout: notaryipc.InteractiveUnlockTimeout,
 	}
 }
 
@@ -97,6 +105,15 @@ func Execute(ctx context.Context, args []string, deps Deps) int {
 		deps.NewRuntime = func(kind sandbox.RuntimeKind) (sandbox.ContainerRuntime, error) {
 			return sandbox.NewRuntime(kind, runner, probe)
 		}
+	}
+	if deps.Notary == nil {
+		deps.Notary = notaryipc.NewDefaultClient()
+	}
+	if deps.Clock == nil {
+		deps.Clock = time.Now
+	}
+	if deps.UnlockTimeout <= 0 {
+		deps.UnlockTimeout = notaryipc.InteractiveUnlockTimeout
 	}
 
 	app := &appContext{

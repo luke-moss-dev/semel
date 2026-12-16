@@ -1,0 +1,324 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/luke-moss-dev/semel/internal/clierr"
+	"github.com/luke-moss-dev/semel/internal/cliui"
+	"github.com/luke-moss-dev/semel/internal/runlog"
+	"github.com/luke-moss-dev/semel/pkg/notaryipc"
+	"github.com/luke-moss-dev/semel/pkg/sandbox"
+	"github.com/spf13/cobra"
+)
+
+const (
+	minSessionTTL = time.Duration(notaryipc.MinSessionTTLSeconds) * time.Second
+	maxSessionTTL = time.Duration(notaryipc.MaxSessionTTLSeconds) * time.Second
+	defSessionTTL = time.Duration(notaryipc.DefaultSessionTTLSeconds) * time.Second
+)
+
+func (a *appContext) notaryClient() notaryipc.Client {
+	if a.deps.Notary != nil {
+		return a.deps.Notary
+	}
+	return notaryipc.NewUnreachableClient(
+		"hardware notary service is unreachable",
+		"Install `/Applications/SemelNotary.app`, approve it in System Settings > General > Login Items & Extensions, or start the platform notary daemon and retry.",
+	)
+}
+
+func mapNotaryError(err error, fallbackRequestID string) *clierr.Error {
+	if err == nil {
+		return nil
+	}
+	if structured, ok := clierr.As(err); ok {
+		if structured.RequestID == "" {
+			return structured.WithRequestID(fallbackRequestID)
+		}
+		return structured
+	}
+	var rpcErr *notaryipc.RPCError
+	if errors.As(err, &rpcErr) && rpcErr != nil {
+		reqID := rpcErr.RequestID
+		if reqID == "" {
+			reqID = fallbackRequestID
+		}
+		remediation := rpcErr.Remediation
+		if remediation == "" {
+			remediation = defaultRemediationForNotaryCode(rpcErr.Code)
+		}
+		return &clierr.Error{
+			Code:            rpcErr.Code,
+			Message:         rpcErr.Message,
+			Remediation:     remediation,
+			FallbackAllowed: rpcErr.FallbackAllowed,
+			RequestID:       reqID,
+			ExitCode:        clierr.ExitPolicyOrFault,
+			Cause:           rpcErr,
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return clierr.New(
+			clierr.CodeNotaryAuthCancelled,
+			fmt.Sprintf("hardware authentication timed out or was cancelled: %v", err),
+			"Retry and complete the macOS Touch ID or login-password prompt within 60 seconds.",
+		).WithRequestID(fallbackRequestID).WithCause(err)
+	}
+	return clierr.New(
+		clierr.CodeNotaryUnreachable,
+		fmt.Sprintf("hardware notary service is unreachable: %v", err),
+		defaultRemediationForNotaryCode(clierr.CodeNotaryUnreachable),
+	).WithRequestID(fallbackRequestID).WithCause(err)
+}
+
+func defaultRemediationForNotaryCode(code string) string {
+	switch code {
+	case clierr.CodeNotaryUnreachable:
+		return "Install `/Applications/SemelNotary.app`, run `/Applications/SemelNotary.app/Contents/MacOS/SemelNotary --register`, and approve Semel in System Settings > General > Login Items & Extensions."
+	case clierr.CodeNotaryAuthUnavailable:
+		return "Run `semel unlock` from an interactive macOS desktop session (Touch ID or login password is unavailable over headless SSH)."
+	case clierr.CodeNotaryAuthLockout:
+		return "Unlock macOS with your login password to clear biometric lockout, then retry `semel unlock`."
+	case clierr.CodeNotaryAuthCancelled:
+		return "Retry the command and approve the Touch ID or login-password prompt within 60 seconds."
+	case clierr.CodeNotarySessionLocked:
+		return "Run `semel unlock` to mint a 1h-8h delegated hardware session and retry."
+	case clierr.CodeNotaryInvalidTTL:
+		return "Pass `--ttl` between `1h` and `8h` (default `4h`)."
+	case clierr.CodeNotaryUnauthorizedCaller:
+		return "Ensure both `semel` and `/Applications/SemelNotary.app` are officially signed with the same Apple Developer Team ID and Hardened Runtime."
+	default:
+		return "Inspect the local Semel log for details and retry."
+	}
+}
+
+func logOnboardingEvent(app *appContext, rec runlog.OnboardingRecord) {
+	logger := app.openLog()
+	if logger == nil {
+		return
+	}
+	defer func() { _ = logger.Close() }()
+	logger.LogOnboarding(rec)
+}
+
+func newUnlockCommand(app *appContext) *cobra.Command {
+	var ttl time.Duration
+
+	cmd := &cobra.Command{
+		Use:     "unlock",
+		Short:   "Unlock a delegated hardware signing session (1h to 8h)",
+		GroupID: "session",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if ttl < minSessionTTL || ttl > maxSessionTTL || ttl%time.Second != 0 {
+				return clierr.NewNoFallback(
+					clierr.CodeNotaryInvalidTTL,
+					fmt.Sprintf("requested session duration %s is outside allowed bounds (1h to 8h)", ttl),
+					"Pass `--ttl` between `1h` and `8h` (default `4h`).",
+				).WithRequestID(app.requestID)
+			}
+
+			unlockCtx, cancel := context.WithTimeout(notaryipc.WithRequestID(cmd.Context(), app.requestID), app.deps.UnlockTimeout)
+			defer cancel()
+
+			res, err := app.notaryClient().UnlockSession(unlockCtx, notaryipc.UnlockSessionParams{
+				TTLSeconds: int(ttl / time.Second),
+			})
+			if err != nil {
+				mapped := mapNotaryError(err, app.requestID)
+				logOnboardingEvent(app, runlog.OnboardingRecord{
+					RequestID: app.requestID,
+					Action:    "unlock",
+					ErrorCode: mapped.Code,
+				})
+				return mapped
+			}
+
+			logOnboardingEvent(app, runlog.OnboardingRecord{
+				RequestID:        app.requestID,
+				Action:           "unlock",
+				DeviceID:         res.DeviceID,
+				AuthMethod:       res.AuthMethod,
+				UnlockDurationMs: res.UnlockDurationMs,
+			})
+
+			return app.ui.RenderUnlock(cliui.UnlockInfo{
+				SessionState:     res.SessionState,
+				SessionID:        res.SessionID,
+				DeviceID:         res.DeviceID,
+				IssuedAt:         res.IssuedAt,
+				ExpiresAt:        res.ExpiresAt,
+				AuthMethod:       res.AuthMethod,
+				UnlockDurationMs: res.UnlockDurationMs,
+			})
+		},
+	}
+
+	cmd.Flags().DurationVar(&ttl, "ttl", defSessionTTL, "Delegated hardware session lifetime (1h-8h)")
+	return cmd
+}
+
+func newLockCommand(app *appContext) *cobra.Command {
+	return &cobra.Command{
+		Use:     "lock",
+		Short:   "Revoke the active delegated hardware signing session",
+		GroupID: "session",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := app.notaryClient().LockSession(notaryipc.WithRequestID(cmd.Context(), app.requestID))
+			if err != nil {
+				return mapNotaryError(err, app.requestID)
+			}
+			return app.ui.RenderLock(cliui.LockInfo{
+				Locked:           res.Locked,
+				RevokedSessionID: res.RevokedSessionID,
+			})
+		},
+	}
+}
+
+func newStatusCommand(app *appContext) *cobra.Command {
+	return &cobra.Command{
+		Use:     "status",
+		Short:   "Show local container runtime and hardware notary readiness",
+		GroupID: "identity",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			sel, err := sandbox.SelectRuntime(ctx, app.deps.Getenv("SEMEL_RUNTIME"), app.deps.Probe)
+			if err != nil {
+				return err
+			}
+			rt, err := app.deps.NewRuntime(sel.Driver)
+			if err != nil {
+				return err
+			}
+			health, err := rt.Probe(ctx)
+			if err != nil {
+				return err
+			}
+
+			info := cliui.StatusInfo{
+				Runtime:          string(health.Driver),
+				RuntimeRunning:   health.Running,
+				RuntimeVersion:   health.Version,
+				PlatformDefault:  sandbox.DefaultPlatform(app.deps.Probe),
+				RosettaAvailable: health.RosettaAvailable,
+				RuntimeStartHint: health.StartHint,
+				FallbackNotice:   sel.FallbackNotice,
+			}
+
+			notaryStatus, nerr := app.notaryClient().GetStatus(notaryipc.WithRequestID(ctx, app.requestID))
+			if nerr != nil {
+				mapped := mapNotaryError(nerr, app.requestID)
+				if mapped.Code == clierr.CodeNotaryUnreachable {
+					info.NotaryState = "unreachable"
+				} else {
+					info.NotaryState = "error"
+				}
+				info.NotaryDetail = mapped.Message
+				info.NotaryErrorCode = mapped.Code
+				info.NotaryRemediation = mapped.Remediation
+				return app.ui.RenderStatus(info)
+			}
+
+			provisioned := notaryStatus.KeyProvisioned
+			info.NotaryState = notaryStatus.SessionState
+			info.NotaryDetail = describeNotaryState(notaryStatus)
+			info.HardwareBackend = notaryStatus.HardwareBackend
+			info.DeviceID = notaryStatus.DeviceID
+			info.KeyProvisioned = &provisioned
+			info.SessionID = notaryStatus.SessionID
+			info.SessionExpiresAt = notaryStatus.SessionExpiresAt
+			info.AuthMethod = notaryStatus.AuthMethod
+			return app.ui.RenderStatus(info)
+		},
+	}
+}
+
+func describeNotaryState(st *notaryipc.GetStatusResult) string {
+	switch st.SessionState {
+	case notaryipc.SessionStateActive:
+		return fmt.Sprintf("delegated hardware session active (%s)", st.AuthMethod)
+	case notaryipc.SessionStateHardwareReady:
+		return "hardware notary ready"
+	case notaryipc.SessionStateLocked:
+		return "hardware session locked (run `semel unlock`)"
+	case notaryipc.SessionStateExpired:
+		return "hardware session expired (run `semel unlock`)"
+	case notaryipc.SessionStateUnprovisioned:
+		return "device identity not provisioned (run `semel identity export`)"
+	default:
+		return st.SessionState
+	}
+}
+
+func newIdentityCommand(app *appContext) *cobra.Command {
+	idCmd := &cobra.Command{
+		Use:     "identity",
+		Short:   "Manage workstation hardware signing identity",
+		GroupID: "identity",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			app.refreshUI()
+			app.ui.RenderHelp(cmd)
+			return nil
+		},
+	}
+
+	var format string
+	var forceReprovision bool
+	exportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "Export the workstation hardware device public key",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if format != "json" && format != "text" {
+				return clierr.New(
+					clierr.CodeSandboxInvalidSpec,
+					fmt.Sprintf("unsupported identity export format %q", format),
+					"Use `--format json` or `--format text`.",
+				)
+			}
+
+			res, err := app.notaryClient().ExportIdentity(notaryipc.WithRequestID(cmd.Context(), app.requestID), notaryipc.ExportIdentityParams{
+				AutoProvision:    notaryipc.BoolPtr(true),
+				ForceReprovision: forceReprovision,
+			})
+			if err != nil {
+				mapped := mapNotaryError(err, app.requestID)
+				logOnboardingEvent(app, runlog.OnboardingRecord{
+					RequestID: app.requestID,
+					Action:    "identity_export",
+					ErrorCode: mapped.Code,
+				})
+				return mapped
+			}
+
+			logOnboardingEvent(app, runlog.OnboardingRecord{
+				RequestID:           app.requestID,
+				Action:              "identity_export",
+				DeviceID:            res.DeviceID,
+				HardwareBackend:     res.HardwareBackend,
+				ProvisionDurationMs: res.ProvisionDurationMs,
+			})
+
+			return app.ui.RenderIdentityExport(cliui.IdentityExportInfo{
+				DeviceID:             res.DeviceID,
+				HardwareBackend:      res.HardwareBackend,
+				KeyAlgorithm:         res.KeyAlgorithm,
+				RootPublicKeyPEM:     res.RootPublicKeyPEM,
+				KeyFingerprintSHA256: res.KeyFingerprintSHA256,
+				ProvisionedAt:        res.ProvisionedAt,
+				ProvisionDurationMs:  res.ProvisionDurationMs,
+			}, format)
+		},
+	}
+	exportCmd.Flags().StringVar(&format, "format", "json", "Output format (json or text)")
+	exportCmd.Flags().BoolVar(&forceReprovision, "force-reprovision", false, "Explicitly mint a replacement hardware device identity")
+
+	idCmd.AddCommand(exportCmd)
+	return idCmd
+}

@@ -14,6 +14,11 @@ coverage.html
 # Semel local workstation proof output and ephemeral state
 .semel/
 
+# Swift build artifacts and macOS app bundles
+.build/
+.swiftpm/
+*.app/
+
 # Editor and OS metadata
 .DS_Store
 *.swp

@@ -36,7 +36,17 @@ const (
 	CodeRuntimeUnavailable     = "SEMEL_RUNTIME_UNAVAILABLE"
 	CodeRuntimeArchUnsupported = "SEMEL_RUNTIME_ARCH_UNSUPPORTED"
 
-	CodeNotaryUnavailable = "SEMEL_NOTARY_UNAVAILABLE"
+	CodeNotaryUnauthorizedCaller   = "SEMEL_NOTARY_UNAUTHORIZED_CALLER"
+	CodeNotaryUnreachable          = "SEMEL_NOTARY_UNREACHABLE"
+	CodeNotarySessionLocked        = "SEMEL_NOTARY_SESSION_LOCKED"
+	CodeNotaryAuthUnavailable      = "SEMEL_NOTARY_AUTH_UNAVAILABLE"
+	CodeNotaryAuthLockout          = "SEMEL_NOTARY_AUTH_LOCKOUT"
+	CodeNotaryAuthCancelled        = "SEMEL_NOTARY_AUTH_CANCELLED"
+	CodeNotaryInvalidTTL           = "SEMEL_NOTARY_INVALID_TTL"
+	CodeNotaryTPMMissing           = "SEMEL_NOTARY_TPM_MISSING"
+	CodeNotaryTPMCleared           = "SEMEL_NOTARY_TPM_CLEARED"
+	CodeNotarySimulatedKeyRejected = "SEMEL_NOTARY_SIMULATED_KEY_REJECTED"
+	CodeNotaryInvalidRequest       = "SEMEL_NOTARY_INVALID_REQUEST"
 )
 
 // Error represents a structured Semel policy, sandbox, runtime, or notary failure.
@@ -206,9 +216,10 @@ func NewRequestID() string {
 	// 80 random bits in bytes 6..15.
 	_, _ = rand.Read(b[6:16])
 
-	// Version 7 (0111) in high nibble of byte 6; RFC 4122 variant (10xx) in byte 8.
+	// Version 7 (0111) in high nibble of byte 6; RFC 9562 variant (10xx) in byte 8.
 	b[6] = (b[6] & 0x0f) | 0x70
 	b[8] = (b[8] & 0x3f) | 0x80
 
-	return "req_" + hex.EncodeToString(b[:])
+	h := hex.EncodeToString(b[:])
+	return "req_" + h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

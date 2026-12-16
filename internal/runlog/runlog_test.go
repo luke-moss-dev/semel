@@ -146,3 +146,62 @@ func TestOpenInExistingSharedTempDirAndConcurrentWriters(t *testing.T) {
 		}
 	}
 }
+
+func TestLogOnboardingWritesLocalTimingRecord(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, LogFileName)
+
+	logger, err := Open(Options{Path: logPath})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = logger.Close() }()
+
+	logger.LogOnboarding(OnboardingRecord{
+		RequestID:           "req_019b1234-5678-7000-8000-000000000002",
+		Action:              "identity_export",
+		DeviceID:            "dev_019b1234-5678-7000-8000-000000000003",
+		HardwareBackend:     "apple_secure_enclave",
+		ProvisionDurationMs: 142,
+	})
+	logger.LogOnboarding(OnboardingRecord{
+		RequestID:        "req_019b1234-5678-7000-8000-000000000004",
+		Action:           "unlock",
+		DeviceID:         "dev_019b1234-5678-7000-8000-000000000003",
+		HardwareBackend:  "apple_secure_enclave",
+		AuthMethod:       "touch_id",
+		UnlockDurationMs: 830,
+	})
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 onboarding lines, got %d", len(lines))
+	}
+
+	var first, second map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal first line: %v", err)
+	}
+	if first["msg"] != "onboarding" || first["action"] != "identity_export" || first["provision_duration_ms"] != float64(142) {
+		t.Fatalf("unexpected first onboarding record: %v", first)
+	}
+	if _, hasUnlock := first["unlock_duration_ms"]; hasUnlock {
+		t.Fatalf("expected inapplicable unlock_duration_ms omitted on identity_export: %v", first)
+	}
+	if _, hasAuth := first["auth_method"]; hasAuth {
+		t.Fatalf("expected empty auth_method omitted on identity_export: %v", first)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal second line: %v", err)
+	}
+	if second["action"] != "unlock" || second["auth_method"] != "touch_id" || second["unlock_duration_ms"] != float64(830) {
+		t.Fatalf("unexpected second onboarding record: %v", second)
+	}
+	if _, hasProv := second["provision_duration_ms"]; hasProv {
+		t.Fatalf("expected inapplicable provision_duration_ms omitted on unlock: %v", second)
+	}
+}

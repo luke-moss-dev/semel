@@ -1,0 +1,119 @@
+{
+  "protocol_version": 1,
+  "dsse_pae_vector": {
+    "payload_type": "application/vnd.in-toto+json",
+    "payload_utf8": "{\"hello\":\"semel\"}",
+    "expected_pae_utf8": "DSSEv1 28 application/vnd.in-toto+json 17 {\"hello\":\"semel\"}"
+  },
+  "requests": {
+    "get_status": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000001",
+      "method": "GetStatus",
+      "params": {}
+    },
+    "export_identity": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000002",
+      "method": "ExportIdentity",
+      "params": {
+        "auto_provision": true,
+        "force_reprovision": false
+      }
+    },
+    "unlock_session": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000003",
+      "method": "UnlockSession",
+      "params": {
+        "ttl_seconds": 14400,
+        "reason": "Unlock Semel Hardware Notary session for local attested test runs"
+      }
+    },
+    "lock_session": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000004",
+      "method": "LockSession",
+      "params": {}
+    },
+    "sign_proof_bundle": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000005",
+      "method": "SignProofBundle",
+      "params": {
+        "statement_input": {
+          "tree_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+          "tree_hash_algorithm": "git-sha1",
+          "ci_spec_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "container_digest": "ghcr.io/acme/ci@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "container_platform": "linux/arm64",
+          "secret_tier": "Tier-1A",
+          "agent_harness_id": "cli",
+          "runtime_driver": "apple-container",
+          "execution_started_at": "2026-12-16T12:00:00Z",
+          "execution_finished_at": "2026-12-16T12:00:14Z",
+          "exit_code": 0
+        }
+      }
+    },
+    "sign_hardware_quote": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000006",
+      "method": "SignHardwareQuote",
+      "params": {
+        "nonce_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+        "purpose": "tier1b_lease",
+        "ci_spec_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pcr_selection": [0, 7]
+      }
+    }
+  },
+  "responses": {
+    "get_status_active": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000001",
+      "ok": true,
+      "result": {
+        "platform": "darwin",
+        "hardware_backend": "apple_secure_enclave",
+        "device_id": "dev_019b1234-5678-7000-8000-000000000010",
+        "key_provisioned": true,
+        "session_state": "active",
+        "session_id": "ses_019b1234-5678-7000-8000-000000000020",
+        "session_expires_at": "2026-12-16T16:00:00Z",
+        "auth_method": "touch_id",
+        "simulated": false
+      }
+    },
+    "error_session_locked": {
+      "protocol_version": 1,
+      "request_id": "req_019b1234-5678-7000-8000-000000000005",
+      "ok": false,
+      "error": {
+        "code": "SEMEL_NOTARY_SESSION_LOCKED",
+        "message": "macOS hardware session is locked or expired",
+        "remediation": "Run `semel unlock` to authenticate with Touch ID or login password.",
+        "fallback_allowed": true,
+        "request_id": "req_019b1234-5678-7000-8000-000000000005",
+        "retryable": true
+      }
+    }
+  },
+  "delegation_payload": {
+    "domain": "semel.se.delegation.v1",
+    "device_id": "dev_019b1234-5678-7000-8000-000000000010",
+    "session_id": "ses_019b1234-5678-7000-8000-000000000020",
+    "session_public_key_sha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "issued_at": "2026-12-16T12:00:00Z",
+    "expires_at": "2026-12-16T16:00:00Z",
+    "auth_method": "touch_id"
+  },
+  "macos_se_quote_payload": {
+    "domain": "semel.se.quote.v1",
+    "device_id": "dev_019b1234-5678-7000-8000-000000000010",
+    "nonce_b64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+    "purpose": "tier1b_lease",
+    "ci_spec_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "issued_at": "2026-12-16T12:00:05Z"
+  }
+}

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +14,7 @@ import (
 	"github.com/luke-moss-dev/semel/internal/clierr"
 	"github.com/luke-moss-dev/semel/internal/cliui"
 	"github.com/luke-moss-dev/semel/internal/runlog"
+	"github.com/luke-moss-dev/semel/pkg/notaryipc"
 	"github.com/luke-moss-dev/semel/pkg/sandbox"
 	"github.com/spf13/cobra"
 )
@@ -65,6 +68,13 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 	}
 	if err := sandbox.ValidateSpecHash(rf.specHash); err != nil {
 		return err
+	}
+	if len(rf.harness) > 64 {
+		return clierr.New(
+			clierr.CodeSandboxInvalidSpec,
+			fmt.Sprintf("harness identifier length %d exceeds 64 characters", len(rf.harness)),
+			"Pass a `--harness` identifier of at most 64 characters.",
+		)
 	}
 	if len(args) == 0 {
 		return clierr.New(
@@ -131,6 +141,53 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			fmt.Sprintf("container runtime %q daemon is stopped", sel.Driver),
 			health.StartHint,
 		)
+	}
+
+	// 2b. On macOS with a configured notary client, verify an active delegated hardware
+	// session before taking the concurrency slot, snapshotting, or starting the container.
+	useMacOSNotary := app.deps.Notary != nil && app.deps.Probe.GOOS() == "darwin"
+	notaryCtx := notaryipc.WithRequestID(ctx, app.requestID)
+	preRunSessionActive := false
+	notaryDeviceID := ""
+	if useMacOSNotary {
+		st, err := app.deps.Notary.GetStatus(notaryCtx)
+		if err != nil {
+			mapped := mapNotaryError(err, app.requestID)
+			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
+			return mapped
+		}
+		notaryDeviceID = st.DeviceID
+		switch st.SessionState {
+		case notaryipc.SessionStateActive, notaryipc.SessionStateHardwareReady:
+			preRunSessionActive = true
+		case notaryipc.SessionStateLocked, notaryipc.SessionStateUnprovisioned, notaryipc.SessionStateExpired:
+			unlockCtx, cancel := context.WithTimeout(notaryCtx, app.deps.UnlockTimeout)
+			unlockRes, uerr := app.deps.Notary.UnlockSession(unlockCtx, notaryipc.UnlockSessionParams{
+				TTLSeconds: notaryipc.DefaultSessionTTLSeconds,
+			})
+			cancel()
+			if uerr != nil {
+				mapped := mapNotaryError(uerr, app.requestID)
+				logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
+				return mapped
+			}
+			notaryDeviceID = unlockRes.DeviceID
+			logOnboardingEvent(app, runlog.OnboardingRecord{
+				RequestID:        app.requestID,
+				Action:           "unlock",
+				DeviceID:         unlockRes.DeviceID,
+				AuthMethod:       unlockRes.AuthMethod,
+				UnlockDurationMs: unlockRes.UnlockDurationMs,
+			})
+		default:
+			err := clierr.New(
+				clierr.CodeNotaryUnreachable,
+				fmt.Sprintf("hardware notary is in non-ready state %q", st.SessionState),
+				defaultRemediationForNotaryCode(clierr.CodeNotaryUnreachable),
+			).WithRequestID(app.requestID)
+			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, err)
+			return err
+		}
 	}
 
 	// 3. Acquire non-blocking flock(2) concurrency slot across active local runs.
@@ -205,6 +262,86 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		app.ui.RenderNotice("rosetta diagnostic", avx2Hint)
 	}
 
+	// 5b. On macOS passing runs (exit 0), seal the execution statement through the hardware
+	// notary, pausing up to 60s for mid-run session expiry re-authentication if needed.
+	var signMs int64
+	var sessionReused bool
+	if useMacOSNotary && res.ExitCode == 0 {
+		startedAt := res.StartedAt
+		finishedAt := res.FinishedAt
+		if startedAt.IsZero() {
+			startedAt = app.deps.Clock().UTC()
+		}
+		if finishedAt.IsZero() {
+			finishedAt = app.deps.Clock().UTC()
+		}
+		harness := rf.harness
+		if harness == "" {
+			harness = "cli"
+		}
+		signParams := notaryipc.SignProofBundleParams{
+			StatementInput: notaryipc.StatementInput{
+				TreeSHA:             res.TreeSHA,
+				TreeHashAlgorithm:   res.HashAlgorithm,
+				CISpecHash:          rf.specHash,
+				ContainerDigest:     rf.image,
+				ContainerPlatform:   res.PlatformExecuted,
+				SecretTier:          "Tier-1A",
+				AgentHarnessID:      harness,
+				RuntimeDriver:       string(res.RuntimeDriver),
+				ExecutionStartedAt:  startedAt.UTC().Format(time.RFC3339),
+				ExecutionFinishedAt: finishedAt.UTC().Format(time.RFC3339),
+				ExitCode:            0,
+			},
+		}
+
+		signRes, serr := app.deps.Notary.SignProofBundle(notaryCtx, signParams)
+		if serr != nil {
+			var rpcErr *notaryipc.RPCError
+			if errors.As(serr, &rpcErr) && rpcErr.Code == notaryipc.CodeSessionLocked {
+				preRunSessionActive = false
+				if app.ui.IsTTYStderr {
+					app.ui.RenderNotice(
+						"hardware session expired",
+						"Hardware session expired during container execution; pausing up to 60s for re-authentication before signing.",
+					)
+				}
+				reauthCtx, cancel := context.WithTimeout(notaryCtx, app.deps.UnlockTimeout)
+				unlockRes, uerr := app.deps.Notary.UnlockSession(reauthCtx, notaryipc.UnlockSessionParams{
+					TTLSeconds: notaryipc.DefaultSessionTTLSeconds,
+				})
+				cancel()
+				if uerr != nil {
+					mapped := mapNotaryError(uerr, app.requestID)
+					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+					return mapped
+				}
+				notaryDeviceID = unlockRes.DeviceID
+				logOnboardingEvent(app, runlog.OnboardingRecord{
+					RequestID:        app.requestID,
+					Action:           "unlock",
+					DeviceID:         unlockRes.DeviceID,
+					AuthMethod:       unlockRes.AuthMethod,
+					UnlockDurationMs: unlockRes.UnlockDurationMs,
+				})
+
+				signRes, serr = app.deps.Notary.SignProofBundle(notaryCtx, signParams)
+				if serr != nil {
+					mapped := mapNotaryError(serr, app.requestID)
+					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+					return mapped
+				}
+			} else {
+				mapped := mapNotaryError(serr, app.requestID)
+				logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+				return mapped
+			}
+		}
+
+		signMs = signRes.SigningDurationMs
+		sessionReused = preRunSessionActive
+	}
+
 	// 6. Write local structured slog JSON timing record with zero network egress.
 	if logger := app.openLog(); logger != nil {
 		logger.LogRun(runlog.RunRecord{
@@ -214,8 +351,8 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			RuntimeProbeMs: health.ProbeDurationMs,
 			SnapshotMs:     res.SnapshotDurationMs,
 			ContainerMs:    res.ContainerDurationMs,
-			SignMs:         0,
-			SessionReused:  false,
+			SignMs:         signMs,
+			SessionReused:  sessionReused,
 			TreeSHA:        res.TreeSHA,
 			SnapshotBytes:  res.SnapshotBytes,
 			SnapshotFiles:  res.SnapshotFiles,
@@ -245,6 +382,9 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		RuntimeProbeMs: health.ProbeDurationMs,
 		SnapshotMs:     res.SnapshotDurationMs,
 		ContainerMs:    res.ContainerDurationMs,
+		SignMs:         signMs,
+		SessionReused:  sessionReused,
+		DeviceID:       notaryDeviceID,
 		DiagnosticHint: avx2Hint,
 		FallbackNotice: sel.FallbackNotice,
 	})

@@ -171,6 +171,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 	app.ui.RenderPhase("probe", fmt.Sprintf("%s ready (%dms)", sel.Driver, health.ProbeDurationMs))
 	app.ui.RenderPhase("snapshot", "streaming immutable workspace snapshot")
 	app.ui.RenderPhase("execute", strings.Join(args, " "))
+	app.ui.RenderSectionBreak()
 
 	containerStdout := io.Writer(app.deps.Stdout)
 	containerStderr := io.Writer(app.deps.Stderr)

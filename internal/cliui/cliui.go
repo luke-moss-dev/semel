@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
 	"github.com/spf13/cobra"
@@ -124,6 +126,46 @@ type RunHeader struct {
 	RepoRoot    string
 }
 
+var ansiSeqPattern = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func visibleWidth(s string) int {
+	return utf8.RuneCountInString(ansiSeqPattern.ReplaceAllString(s, ""))
+}
+
+// renderBox draws a symmetric rounded box with exact left and right borders aligned
+// to visible rune width (ignoring ANSI escape codes).
+func renderBox(w io.Writer, color bool, borderSeq, titleStyled string, rows []string) {
+	innerWidth := 68
+	titleW := visibleWidth(titleStyled)
+	if minForTitle := titleW + 4; minForTitle > innerWidth {
+		innerWidth = minForTitle
+	}
+	for _, r := range rows {
+		if rw := visibleWidth(r); rw > innerWidth {
+			innerWidth = rw
+		}
+	}
+
+	fillDashes := innerWidth + 1 - titleW
+	if fillDashes < 2 {
+		fillDashes = 2
+	}
+
+	top := style(color, borderSeq, "╭─ ") + titleStyled + style(color, borderSeq, " "+strings.Repeat("─", fillDashes)+"╮")
+	bot := style(color, borderSeq, "╰"+strings.Repeat("─", innerWidth+4)+"╯")
+	bar := style(color, borderSeq, "│")
+
+	fmt.Fprintln(w, top)
+	for _, r := range rows {
+		pad := innerWidth - visibleWidth(r)
+		if pad < 0 {
+			pad = 0
+		}
+		fmt.Fprintf(w, "%s  %s%s  %s\n", bar, r, strings.Repeat(" ", pad), bar)
+	}
+	fmt.Fprintln(w, bot)
+}
+
 // RenderRunHeader writes the pre-execution summary banner to stderr on interactive TTYs
 // so container stdout remains cleanly separable.
 func (u *UI) RenderRunHeader(h RunHeader) {
@@ -131,27 +173,25 @@ func (u *UI) RenderRunHeader(h RunHeader) {
 		return
 	}
 	c := u.ColorStderr
-	b := style(c, ansiBorder, "│")
-	top := style(c, ansiBorder, "╭─ ") + style(c, ansiBold+ansiCyan, "SEMEL") + style(c, ansiSlate, " · hermetic local run ") + style(c, ansiBorder, "──────────────────────────────╮")
-	bot := style(c, ansiBorder, "╰──────────────────────────────────────────────────────────────────╯")
-
-	fmt.Fprintln(u.Stderr, top)
-	fmt.Fprintf(u.Stderr, "%s %s %s\n", b, style(c, ansiSlate, "image   "), style(c, ansiWhite, shortenDigest(h.ImageDigest)))
-	fmt.Fprintf(u.Stderr, "%s %s %s  %s %s\n",
-		b,
-		style(c, ansiSlate, "runtime "),
-		style(c, ansiViolet+ansiBold, h.Runtime),
-		style(c, ansiSlate, "platform"),
-		style(c, ansiCyan, h.Platform),
-	)
-	fmt.Fprintf(u.Stderr, "%s %s %s  %s %s\n",
-		b,
-		style(c, ansiSlate, "workdir "),
-		style(c, ansiWhite, h.Workdir),
-		style(c, ansiSlate, "request "),
-		style(c, ansiDim+ansiSlate, h.RequestID),
-	)
-	fmt.Fprintln(u.Stderr, bot)
+	title := style(c, ansiBold+ansiCyan, "SEMEL") + style(c, ansiSlate, " · hermetic local run")
+	rows := []string{
+		fmt.Sprintf("%s %s", style(c, ansiSlate, "image   "), style(c, ansiWhite, shortenDigest(h.ImageDigest))),
+		fmt.Sprintf("%s %s   %s %s",
+			style(c, ansiSlate, "runtime "),
+			style(c, ansiViolet+ansiBold, h.Runtime),
+			style(c, ansiSlate, "platform"),
+			style(c, ansiCyan, h.Platform),
+		),
+		fmt.Sprintf("%s %s   %s %s",
+			style(c, ansiSlate, "workdir "),
+			style(c, ansiWhite, h.Workdir),
+			style(c, ansiSlate, "request "),
+			style(c, ansiDim+ansiSlate, h.RequestID),
+		),
+	}
+	fmt.Fprintln(u.Stderr)
+	renderBox(u.Stderr, c, ansiBorder, title, rows)
+	fmt.Fprintln(u.Stderr)
 }
 
 // RenderPhase prints a concise live phase status line on interactive TTYs.
@@ -167,6 +207,15 @@ func (u *UI) RenderPhase(phase, detail string) {
 	)
 }
 
+// RenderSectionBreak writes a single blank separator line on interactive TTY stderr
+// so container output has breathing room below phase lines.
+func (u *UI) RenderSectionBreak() {
+	if u.JSONMode || !u.IsTTYStderr {
+		return
+	}
+	fmt.Fprintln(u.Stderr)
+}
+
 // RenderNotice emits a high-visibility amber callout box on TTY stderr or a single-line
 // plain notice on non-TTY stderr. Suppressed in --json mode (carried in RunSummary JSON).
 func (u *UI) RenderNotice(title, body string) {
@@ -175,11 +224,15 @@ func (u *UI) RenderNotice(title, body string) {
 	}
 	if u.IsTTYStderr {
 		c := u.ColorStderr
-		fmt.Fprintln(u.Stderr, style(c, ansiAmber, "╭─ ")+style(c, ansiBold+ansiAmber+ansiBgAmber, " "+strings.ToUpper(title)+" ")+style(c, ansiAmber, " ─────────────────────────────────────────"))
-		for _, line := range wrapLines(body, 66) {
-			fmt.Fprintf(u.Stderr, "%s %s\n", style(c, ansiAmber, "│"), style(c, ansiWhite, line))
+		titleStyled := style(c, ansiBold+ansiAmber+ansiBgAmber, " "+strings.ToUpper(title)+" ")
+		wrapped := wrapLines(body, 66)
+		rows := make([]string, 0, len(wrapped))
+		for _, line := range wrapped {
+			rows = append(rows, style(c, ansiWhite, line))
 		}
-		fmt.Fprintln(u.Stderr, style(c, ansiAmber, "╰──────────────────────────────────────────────────────────────────"))
+		fmt.Fprintln(u.Stderr)
+		renderBox(u.Stderr, c, ansiAmber, titleStyled, rows)
+		fmt.Fprintln(u.Stderr)
 		return
 	}
 	fmt.Fprintf(u.Stderr, "semel: %s: %s\n", title, body)
@@ -230,35 +283,30 @@ func (u *UI) RenderRunSummary(s RunSummary) error {
 		borderSeq = ansiRed
 	}
 
-	b := style(c, borderSeq, "│")
-	fmt.Fprintf(u.Stderr, "\n%s %s %s\n",
-		style(c, borderSeq, "╭─"),
-		badge,
-		style(c, borderSeq, "─────────────────────────────────────────────────────────"),
-	)
-	fmt.Fprintf(u.Stderr, "%s %s %s  %s\n",
-		b,
-		style(c, ansiSlate, "tree_sha"),
-		style(c, ansiCyan+ansiBold, s.TreeSHA),
-		style(c, ansiDim+ansiSlate, "("+s.HashAlgorithm+")"),
-	)
-	fmt.Fprintf(u.Stderr, "%s %s %d files · %s   %s %s (%s)\n",
-		b,
-		style(c, ansiSlate, "snapshot"),
-		s.SnapshotFiles,
-		formatBytes(s.SnapshotBytes),
-		style(c, ansiSlate, "runtime"),
-		style(c, ansiViolet, s.Runtime),
-		s.Platform,
-	)
-	fmt.Fprintf(u.Stderr, "%s %s probe %dms · snapshot %dms · container %dms\n",
-		b,
-		style(c, ansiSlate, "timings "),
-		s.RuntimeProbeMs,
-		s.SnapshotMs,
-		s.ContainerMs,
-	)
-	fmt.Fprintln(u.Stderr, style(c, borderSeq, "╰──────────────────────────────────────────────────────────────────"))
+	rows := []string{
+		fmt.Sprintf("%s %s  %s",
+			style(c, ansiSlate, "tree_sha"),
+			style(c, ansiCyan+ansiBold, s.TreeSHA),
+			style(c, ansiDim+ansiSlate, "("+s.HashAlgorithm+")"),
+		),
+		fmt.Sprintf("%s %d files · %s   %s %s (%s)",
+			style(c, ansiSlate, "snapshot"),
+			s.SnapshotFiles,
+			formatBytes(s.SnapshotBytes),
+			style(c, ansiSlate, "runtime"),
+			style(c, ansiViolet, s.Runtime),
+			s.Platform,
+		),
+		fmt.Sprintf("%s probe %dms · snapshot %dms · container %dms",
+			style(c, ansiSlate, "timings "),
+			s.RuntimeProbeMs,
+			s.SnapshotMs,
+			s.ContainerMs,
+		),
+	}
+	fmt.Fprintln(u.Stderr)
+	renderBox(u.Stderr, c, borderSeq, badge, rows)
+	fmt.Fprintln(u.Stderr)
 	return nil
 }
 
@@ -274,21 +322,17 @@ func (u *UI) RenderError(err *clierr.Error) error {
 
 	env := err.Envelope()
 	c := u.ColorStderr
-	b := style(c, ansiRed, "│")
+	title := style(c, ansiBold+ansiRed+ansiBgRed, " "+env.Code+" ")
 
-	fmt.Fprintf(u.Stderr, "%s %s %s\n",
-		style(c, ansiRed, "╭─"),
-		style(c, ansiBold+ansiRed+ansiBgRed, " "+env.Code+" "),
-		style(c, ansiRed, "────────────────────────────────────"),
-	)
+	var rows []string
 	for _, line := range wrapLines(env.Message, 64) {
-		fmt.Fprintf(u.Stderr, "%s %s\n", b, style(c, ansiWhite+ansiBold, line))
+		rows = append(rows, style(c, ansiWhite+ansiBold, line))
 	}
 	if env.Remediation != "" {
-		fmt.Fprintf(u.Stderr, "%s\n", b)
-		fmt.Fprintf(u.Stderr, "%s %s\n", b, style(c, ansiAmber+ansiBold, "Remediation:"))
-		for _, line := range wrapLines(env.Remediation, 64) {
-			fmt.Fprintf(u.Stderr, "%s   %s\n", b, style(c, ansiCyan, line))
+		rows = append(rows, "")
+		rows = append(rows, style(c, ansiAmber+ansiBold, "Remediation:"))
+		for _, line := range wrapLines(env.Remediation, 62) {
+			rows = append(rows, "  "+style(c, ansiCyan, line))
 		}
 	}
 	fbText := "allowed"
@@ -297,15 +341,17 @@ func (u *UI) RenderError(err *clierr.Error) error {
 		fbText = "denied (hard policy violation)"
 		fbSeq = ansiRed + ansiBold
 	}
-	fmt.Fprintf(u.Stderr, "%s\n", b)
-	fmt.Fprintf(u.Stderr, "%s %s %s   %s %s\n",
-		b,
+	rows = append(rows, "")
+	rows = append(rows, fmt.Sprintf("%s %s   %s %s",
 		style(c, ansiSlate, "fallback:"),
 		style(c, fbSeq, fbText),
 		style(c, ansiSlate, "request:"),
 		style(c, ansiDim+ansiSlate, env.RequestID),
-	)
-	fmt.Fprintln(u.Stderr, style(c, ansiRed, "╰──────────────────────────────────────────────────────────────────"))
+	))
+
+	fmt.Fprintln(u.Stderr)
+	renderBox(u.Stderr, c, ansiRed, title, rows)
+	fmt.Fprintln(u.Stderr)
 	return nil
 }
 
@@ -339,6 +385,7 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 		rtBadge = style(c, ansiBold+ansiRed, "STOPPED")
 	}
 
+	fmt.Fprintln(u.Stdout)
 	fmt.Fprintf(u.Stdout, "%s %s\n",
 		style(c, ansiBold+ansiCyan, "SEMEL"),
 		style(c, ansiSlate, "workstation status"),
@@ -371,6 +418,7 @@ func (u *UI) RenderStatus(st StatusInfo) error {
 		style(c, ansiAmber+ansiBold, st.NotaryState),
 		style(c, ansiSlate, st.NotaryDetail),
 	)
+	fmt.Fprintln(u.Stdout)
 	return nil
 }
 

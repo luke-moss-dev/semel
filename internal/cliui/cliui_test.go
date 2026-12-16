@@ -191,3 +191,83 @@ func TestRenderNoticeSuppressedInJSONModeAndStatusShowsRosetta(t *testing.T) {
 		t.Fatalf("expected 16-char padded label inside ANSI styling, got:\n%s", rendered)
 	}
 }
+
+func assertSymmetricBox(t *testing.T, name, raw string) {
+	t.Helper()
+	if !strings.HasPrefix(raw, "\n") || !strings.HasSuffix(raw, "\n\n") {
+		t.Fatalf("%s: expected leading and trailing blank lines for breathing room, got %q", name, raw)
+	}
+	lines := strings.Split(strings.Trim(raw, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("%s: expected at least 3 box lines, got %d", name, len(lines))
+	}
+	wantWidth := visibleWidth(lines[0])
+	for i, line := range lines {
+		plain := ansiSeqPattern.ReplaceAllString(line, "")
+		if gotWidth := visibleWidth(line); gotWidth != wantWidth {
+			t.Fatalf("%s line %d width mismatch: got %d, want %d\nplain: %q", name, i, gotWidth, wantWidth, plain)
+		}
+		switch i {
+		case 0:
+			if !strings.HasPrefix(plain, "╭─ ") || !strings.HasSuffix(plain, "╮") {
+				t.Fatalf("%s top border malformed: %q", name, plain)
+			}
+		case len(lines) - 1:
+			if !strings.HasPrefix(plain, "╰") || !strings.HasSuffix(plain, "╯") {
+				t.Fatalf("%s bottom border malformed: %q", name, plain)
+			}
+		default:
+			if !strings.HasPrefix(plain, "│") || !strings.HasSuffix(plain, "│") {
+				t.Fatalf("%s body line %d missing left/right borders: %q", name, i, plain)
+			}
+		}
+	}
+}
+
+func TestBoxBordersSymmetricAndAligned(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	var buf bytes.Buffer
+	ui := New(Options{
+		Stderr:         &buf,
+		ForceTTYStderr: boolPtr(true),
+	})
+
+	ui.RenderRunHeader(RunHeader{
+		RequestID:   "req_01a27f0899f072dfb7a4173c1765187b",
+		ImageDigest: "docker.io/library/alpine@sha256:" + strings.Repeat("a", 64),
+		Runtime:     "apple-container",
+		Platform:    "linux/arm64",
+		Workdir:     "/workspace",
+	})
+	assertSymmetricBox(t, "RenderRunHeader", buf.String())
+
+	buf.Reset()
+	_ = ui.RenderRunSummary(RunSummary{
+		Status:         "passed",
+		ExitCode:       0,
+		Runtime:        "apple-container",
+		Platform:       "linux/arm64",
+		TreeSHA:        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+		HashAlgorithm:  "git-sha1",
+		SnapshotFiles:  12,
+		SnapshotBytes:  4096,
+		RuntimeProbeMs: 18,
+		SnapshotMs:     120,
+		ContainerMs:    540,
+	})
+	assertSymmetricBox(t, "RenderRunSummary", buf.String())
+
+	buf.Reset()
+	ui.RenderNotice("runtime fallback", "falling back to colima (macOS 15 precedes macOS 26)")
+	assertSymmetricBox(t, "RenderNotice", buf.String())
+
+	buf.Reset()
+	_ = ui.RenderError(clierr.NewNoFallback(
+		clierr.CodeSandboxDockerSockForbidden,
+		"refusing forbidden host socket mount /var/run/docker.sock",
+		"Remove host socket mounts.",
+	).WithRequestID("req_01a27f0899f072dfb7a4173c1765187b"))
+	assertSymmetricBox(t, "RenderError", buf.String())
+}

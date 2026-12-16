@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/luke-moss-dev/semel/internal/clierr"
 	"github.com/luke-moss-dev/semel/internal/cliui"
 	"github.com/luke-moss-dev/semel/internal/runlog"
+	"github.com/luke-moss-dev/semel/pkg/attest"
 	"github.com/luke-moss-dev/semel/pkg/notaryipc"
 	"github.com/luke-moss-dev/semel/pkg/sandbox"
 	"github.com/spf13/cobra"
@@ -50,7 +55,7 @@ func newRunCommand(app *appContext) *cobra.Command {
 	cmd.Flags().StringVar(&rf.platform, "platform", "", "Target Linux platform (linux/arm64 or linux/amd64)")
 	cmd.Flags().StringVar(&rf.workdir, "workdir", sandbox.DefaultWorkdir, "Container workspace mount path")
 	cmd.Flags().StringVar(&rf.repo, "repo", ".", "Path to local Git repository root")
-	cmd.Flags().StringVar(&rf.output, "output", "", "Proof bundle output path (reserved for hardware notary sealing)")
+	cmd.Flags().StringVar(&rf.output, "output", "", "Proof bundle output path (defaults to <repo>/.semel/proofs/<tree_sha>.dsse.json)")
 	cmd.Flags().StringVar(&rf.harness, "harness", "cli", "Calling harness identifier")
 	cmd.Flags().StringArrayVar(&rf.mounts, "mount", nil, "Extra bind mount (<src>:<dst>[:ro]); host container/notary sockets are forbidden")
 	cmd.Flags().StringArrayVarP(&rf.envs, "env", "e", nil, "Environment variable passed into the container (KEY=VALUE)")
@@ -75,6 +80,15 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			fmt.Sprintf("harness identifier length %d exceeds 64 characters", len(rf.harness)),
 			"Pass a `--harness` identifier of at most 64 characters.",
 		)
+	}
+	if strings.TrimSpace(rf.output) != "" {
+		if err := attest.ValidateProofOutputPath(rf.output); err != nil {
+			return clierr.New(
+				clierr.CodeProofWriteFailed,
+				fmt.Sprintf("invalid proof bundle output path %q: %v", rf.output, err),
+				"Pass a writable regular file path (not a directory or symbolic link) to `--output`.",
+			).WithRequestID(app.requestID).WithCause(err)
+		}
 	}
 	if len(args) == 0 {
 		return clierr.New(
@@ -281,10 +295,21 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		app.ui.RenderNotice("rosetta diagnostic", avx2Hint)
 	}
 
+	platformExec := res.PlatformExecuted
+	if platformExec == "" {
+		platformExec = platformRes.Platform
+	}
+	driverExec := res.RuntimeDriver
+	if driverExec == "" {
+		driverExec = sel.Driver
+	}
+
 	// 5b. On macOS and Linux passing runs (exit 0), seal the execution statement through
-	// the hardware notary. On macOS, pause up to 60s for mid-run session expiry re-auth.
+	// the hardware notary, validate the returned DSSE envelope, and persist it atomically.
+	// On macOS, pause up to 60s for mid-run session expiry re-auth.
 	var signMs int64
 	var sessionReused bool
+	var proofPath string
 	if useNotary && res.ExitCode == 0 {
 		startedAt := res.StartedAt
 		finishedAt := res.FinishedAt
@@ -304,10 +329,10 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				TreeHashAlgorithm:   res.HashAlgorithm,
 				CISpecHash:          rf.specHash,
 				ContainerDigest:     rf.image,
-				ContainerPlatform:   res.PlatformExecuted,
+				ContainerPlatform:   platformExec,
 				SecretTier:          "Tier-1A",
 				AgentHarnessID:      harness,
-				RuntimeDriver:       string(res.RuntimeDriver),
+				RuntimeDriver:       string(driverExec),
 				ExecutionStartedAt:  startedAt.UTC().Format(time.RFC3339),
 				ExecutionFinishedAt: finishedAt.UTC().Format(time.RFC3339),
 				ExitCode:            0,
@@ -332,7 +357,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				cancel()
 				if uerr != nil {
 					mapped := mapNotaryError(uerr, app.requestID, goos)
-					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+					logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 					return mapped
 				}
 				notaryDeviceID = unlockRes.DeviceID
@@ -348,16 +373,78 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				signRes, serr = app.deps.Notary.SignProofBundle(notaryCtx, signParams)
 				if serr != nil {
 					mapped := mapNotaryError(serr, app.requestID, goos)
-					logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+					logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 					return mapped
 				}
 			} else {
 				mapped := mapNotaryError(serr, app.requestID, goos)
-				logRunFailure(app, string(res.RuntimeDriver), res.PlatformExecuted, health.ProbeDurationMs, mapped)
+				logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 				return mapped
 			}
 		}
 
+		bundleBytes, merr := json.Marshal(signRes.DSSEEnvelope)
+		if merr != nil {
+			err := clierr.New(
+				clierr.CodeProofInvalid,
+				fmt.Sprintf("failed to encode sealed proof bundle: %v", merr),
+				"Retry the run or inspect the hardware notary service logs.",
+			).WithRequestID(app.requestID).WithCause(merr)
+			logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, err)
+			return err
+		}
+
+		if _, verr := attest.ValidateSealedBundle(bundleBytes, attest.ExpectedBundleBinding{
+			TreeSHA:           res.TreeSHA,
+			TreeHashAlgorithm: res.HashAlgorithm,
+			CISpecHash:        rf.specHash,
+			ContainerDigest:   rf.image,
+			Platform:          platformExec,
+			RuntimeDriver:     string(driverExec),
+			SecretTier:        "Tier-1A",
+			DeviceID:          notaryDeviceID,
+			AgentHarnessID:    harness,
+		}); verr != nil {
+			err := clierr.New(
+				clierr.CodeProofInvalid,
+				fmt.Sprintf("notary returned an invalid proof bundle: %v", verr),
+				"Verify the hardware notary service version and retry.",
+			).WithRequestID(app.requestID).WithCause(verr)
+			logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, err)
+			return err
+		}
+
+		destPath := strings.TrimSpace(rf.output)
+		var writtenPath string
+		var werr error
+		if destPath == "" {
+			proofRepoRoot := resolveProofRepoRoot(ctx, repoRoot)
+			var perr error
+			destPath, perr = attest.DefaultProofPath(proofRepoRoot, res.TreeSHA)
+			if perr != nil {
+				err := clierr.New(
+					clierr.CodeProofWriteFailed,
+					fmt.Sprintf("unable to determine proof bundle output path: %v", perr),
+					"Pass an explicit `--output <file>` path or run from a valid Git repository.",
+				).WithRequestID(app.requestID).WithCause(perr)
+				logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, err)
+				return err
+			}
+			writtenPath, werr = attest.WriteProofBundleAtomicUnderRoot(proofRepoRoot, destPath, bundleBytes)
+		} else {
+			writtenPath, werr = attest.WriteProofBundleAtomic(destPath, bundleBytes)
+		}
+		if werr != nil {
+			err := clierr.New(
+				clierr.CodeProofWriteFailed,
+				fmt.Sprintf("unable to persist proof bundle to %q: %v", destPath, werr),
+				"Check directory permissions and ensure the target path and parent directories contain no symbolic links.",
+			).WithRequestID(app.requestID).WithCause(werr)
+			logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, err)
+			return err
+		}
+
+		proofPath = writtenPath
 		signMs = signRes.SigningDurationMs
 		sessionReused = preRunSessionActive
 	}
@@ -366,8 +453,8 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 	if logger := app.openLog(); logger != nil {
 		logger.LogRun(runlog.RunRecord{
 			RequestID:      app.requestID,
-			Runtime:        string(res.RuntimeDriver),
-			Platform:       res.PlatformExecuted,
+			Runtime:        string(driverExec),
+			Platform:       platformExec,
 			RuntimeProbeMs: health.ProbeDurationMs,
 			SnapshotMs:     res.SnapshotDurationMs,
 			ContainerMs:    res.ContainerDurationMs,
@@ -393,8 +480,8 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		RequestID:      app.requestID,
 		Status:         statusStr,
 		ExitCode:       res.ExitCode,
-		Runtime:        string(res.RuntimeDriver),
-		Platform:       res.PlatformExecuted,
+		Runtime:        string(driverExec),
+		Platform:       platformExec,
 		TreeSHA:        res.TreeSHA,
 		HashAlgorithm:  res.HashAlgorithm,
 		SnapshotBytes:  res.SnapshotBytes,
@@ -405,11 +492,31 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		SignMs:         signMs,
 		SessionReused:  sessionReused,
 		DeviceID:       notaryDeviceID,
+		ProofPath:      proofPath,
 		DiagnosticHint: avx2Hint,
 		FallbackNotice: sel.FallbackNotice,
 	})
 
 	return nil
+}
+
+// resolveProofRepoRoot resolves the Git repository top-level directory for repoPath so
+// default proof bundles always land at <git-toplevel>/.semel/proofs/<tree_sha>.dsse.json
+// even when --repo points to a nested subdirectory.
+func resolveProofRepoRoot(ctx context.Context, repoPath string) string {
+	absPath, err := filepath.Abs(repoPath)
+	if err != nil {
+		absPath = repoPath
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", absPath, "rev-parse", "--show-toplevel")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err == nil {
+		if top := strings.TrimSpace(out.String()); top != "" {
+			return filepath.Clean(top)
+		}
+	}
+	return filepath.Clean(absPath)
 }
 
 func logRunFailure(app *appContext, driver, platform string, probeMs int64, err error) {

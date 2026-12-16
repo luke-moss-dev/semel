@@ -695,4 +695,23 @@ func TestServiceUnlockFirstIdempotentExportAndForceReprovisionRecovery(t *testin
 			t.Fatalf("oversized invalid request_id must never be echoed into error response")
 		}
 	})
+
+	t.Run("explicit_empty_ci_spec_hash_rejected_on_device_enrollment", func(t *testing.T) {
+		backend := newFakeTPMBackend()
+		svc := NewService(backend, NewStateStore(filepath.Join(t.TempDir(), "state.json")), time.Now, nil)
+
+		nonceB64 := notaryipc.EncodeBase64(bytes.Repeat([]byte{0x11}, 16))
+		for _, badParams := range []string{
+			`{"nonce_b64":"` + nonceB64 + `","purpose":"device_enrollment","ci_spec_hash":""}`,
+			`{"nonce_b64":"` + nonceB64 + `","purpose":"device_enrollment","CI_SPEC_HASH":""}`,
+			`{"nonce_b64":"` + nonceB64 + `","purpose":"device_enrollment","ci_spec_hash":null}`,
+		} {
+			reqID := notaryipc.NewRequestID()
+			frame := []byte(`{"protocol_version":1,"request_id":"` + reqID + `","method":"SignHardwareQuote","params":` + badParams + `}`)
+			_, _, _, rerr := svc.HandleFrame(frame)
+			if rerr == nil || rerr.Code != notaryipc.CodeInvalidRequest || rerr.FallbackAllowed {
+				t.Fatalf("expected non-fallback %s for %s, got %+v", notaryipc.CodeInvalidRequest, badParams, rerr)
+			}
+		}
+	})
 }

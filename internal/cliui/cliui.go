@@ -252,11 +252,12 @@ type RunSummary struct {
 	RuntimeProbeMs  int64  `json:"runtime_probe_ms"`
 	SnapshotMs      int64  `json:"snapshot_ms"`
 	ContainerMs     int64  `json:"container_ms"`
-	SignMs          int64  `json:"sign_ms,omitempty"`
-	SessionReused   bool   `json:"session_reused,omitempty"`
-	DeviceID        string `json:"device_id,omitempty"`
-	DiagnosticHint  string `json:"diagnostic_hint,omitempty"`
-	FallbackNotice  string `json:"fallback_notice,omitempty"`
+	SignMs         int64  `json:"sign_ms,omitempty"`
+	SessionReused  bool   `json:"session_reused,omitempty"`
+	DeviceID       string `json:"device_id,omitempty"`
+	ProofPath      string `json:"proof_path,omitempty"`
+	DiagnosticHint string `json:"diagnostic_hint,omitempty"`
+	FallbackNotice string `json:"fallback_notice,omitempty"`
 }
 
 func writeJSONLine(w io.Writer, v any) error {
@@ -314,6 +315,12 @@ func (u *UI) RenderRunSummary(s RunSummary) error {
 			s.Platform,
 		),
 		timingsLine,
+	}
+	if s.ProofPath != "" {
+		rows = append(rows, fmt.Sprintf("%s %s",
+			style(c, ansiSlate, "proof   "),
+			style(c, ansiMint, s.ProofPath),
+		))
 	}
 	fmt.Fprintln(u.Stderr)
 	renderBox(u.Stderr, c, borderSeq, badge, rows)

@@ -524,4 +524,78 @@ final class NotaryServiceTests: XCTestCase {
         )
         XCTAssertEqual((rolledBackStatus["result"] as? [String: Any])?["session_state"] as? String, "expired")
     }
+
+    func testExportVectorsForCrossLanguageVerification() throws {
+        // Export identity, unlock delegated session, seal Proof Bundle, and sign both quote purposes.
+        let exportResp = try decodeResponse(
+            service.handleRequest(frameData: try TestFixtures.makeRequestFrame(method: "ExportIdentity"), caller: TestFixtures.cliCaller)
+        )
+        XCTAssertEqual(exportResp["ok"] as? Bool, true)
+        let exportRes = try XCTUnwrap(exportResp["result"] as? [String: Any])
+        let rootPEM = try XCTUnwrap(exportRes["root_public_key_pem"] as? String)
+        let deviceID = try XCTUnwrap(exportRes["device_id"] as? String)
+
+        authProvider.nextMethod = .touchID
+        let unlockResp = try decodeResponse(
+            service.handleRequest(frameData: try TestFixtures.makeRequestFrame(method: "UnlockSession"), caller: TestFixtures.cliCaller)
+        )
+        XCTAssertEqual(unlockResp["ok"] as? Bool, true)
+
+        let signResp = try decodeResponse(
+            service.handleRequest(
+                frameData: try TestFixtures.makeRequestFrame(
+                    method: "SignProofBundle",
+                    params: ["statement_input": TestFixtures.sampleStatementInput()]
+                ),
+                caller: TestFixtures.cliCaller
+            )
+        )
+        XCTAssertEqual(signResp["ok"] as? Bool, true)
+        let signRes = try XCTUnwrap(signResp["result"] as? [String: Any])
+        let proofBundle = try XCTUnwrap(signRes["dsse_envelope"] as? [String: Any])
+
+        let nonceB64 = WireEncoding.encodeBase64(Data(repeating: 0x5a, count: 32))
+        let enrollResp = try decodeResponse(
+            service.handleRequest(
+                frameData: try TestFixtures.makeRequestFrame(
+                    method: "SignHardwareQuote",
+                    params: ["nonce_b64": nonceB64, "purpose": "device_enrollment"]
+                ),
+                caller: TestFixtures.cliCaller
+            )
+        )
+        XCTAssertEqual(enrollResp["ok"] as? Bool, true)
+        let enrollQuote = try XCTUnwrap(enrollResp["result"] as? [String: Any])
+
+        let specHash = "sha256:" + String(repeating: "e", count: 64)
+        let leaseResp = try decodeResponse(
+            service.handleRequest(
+                frameData: try TestFixtures.makeRequestFrame(
+                    method: "SignHardwareQuote",
+                    params: ["nonce_b64": nonceB64, "purpose": "tier1b_lease", "ci_spec_hash": specHash]
+                ),
+                caller: TestFixtures.proxyCaller
+            )
+        )
+        XCTAssertEqual(leaseResp["ok"] as? Bool, true)
+        let leaseQuote = try XCTUnwrap(leaseResp["result"] as? [String: Any])
+
+        let vectorObj: [String: Any] = [
+            "device_id": deviceID,
+            "root_public_key_pem": rootPEM,
+            "now": WireEncoding.formatRFC3339UTC(clock.now()),
+            "nonce_b64": nonceB64,
+            "ci_spec_hash": specHash,
+            "proof_bundle": proofBundle,
+            "enrollment_quote": enrollQuote,
+            "lease_quote": leaseQuote
+        ]
+        let vectorData = try JSONSerialization.data(withJSONObject: vectorObj, options: [.sortedKeys])
+        XCTAssertGreaterThan(vectorData.count, 100)
+
+        if let outPath = ProcessInfo.processInfo.environment["SEMEL_SWIFT_VECTOR_OUT"], !outPath.isEmpty {
+            let outURL = URL(fileURLWithPath: outPath)
+            try vectorData.write(to: outURL, options: .atomic)
+        }
+    }
 }

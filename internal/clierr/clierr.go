@@ -47,6 +47,9 @@ const (
 	CodeNotaryTPMCleared           = "SEMEL_NOTARY_TPM_CLEARED"
 	CodeNotarySimulatedKeyRejected = "SEMEL_NOTARY_SIMULATED_KEY_REJECTED"
 	CodeNotaryInvalidRequest       = "SEMEL_NOTARY_INVALID_REQUEST"
+
+	CodeProofInvalid     = "SEMEL_PROOF_INVALID"
+	CodeProofWriteFailed = "SEMEL_PROOF_WRITE_FAILED"
 )
 
 // Error represents a structured Semel policy, sandbox, runtime, or notary failure.

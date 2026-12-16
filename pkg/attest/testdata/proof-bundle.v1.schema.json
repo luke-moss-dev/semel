@@ -1,0 +1,317 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://semel.dev/schemas/proof-bundle/v1.schema.json",
+  "title": "Semel Proof Bundle (DSSE v1.0 / in-toto v1 / Hardware Execution Predicate v1)",
+  "description": "Canonical JSON Schema for hardware-sealed Semel Proof Bundles (media type application/vnd.semel.proof.v1+json wrapping application/vnd.dsse.envelope.v1+json). All Base64 fields use RFC 4648 standard Base64 with '=' padding. Maximum serialized bundle size: 51200 bytes (50 KB).",
+  "type": "object",
+  "required": ["payloadType", "payload", "signatures"],
+  "additionalProperties": false,
+  "properties": {
+    "payloadType": {
+      "type": "string",
+      "const": "application/vnd.in-toto+json"
+    },
+    "payload": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "RFC 4648 standard Base64-encoded UTF-8 JSON bytes of `#/$defs/InTotoStatement`."
+    },
+    "signatures": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["keyid", "sig"],
+        "additionalProperties": false,
+        "properties": {
+          "keyid": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "SHA-256 fingerprint (`sha256:` + lowercase hex of SPKI DER bytes) of the root Device Identity public key. Must equal `predicate.hardware.root_key_fingerprint`."
+          },
+          "sig": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "RFC 4648 standard Base64-encoded ASN.1 DER ECDSA P-256 SHA-256 signature over DSSE v1.0 PAE(`application/vnd.in-toto+json`, decoded_payload). Signed by `session_delegation.session_public_key_pem` on macOS (`apple_se_delegation_v1`) or `tpm2_evidence.signing_public_key_pem` on Linux (`linux_tpm2_v1`)."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "InTotoStatement": {
+      "title": "in-toto Statement v1",
+      "type": "object",
+      "required": ["_type", "subject", "predicateType", "predicate"],
+      "additionalProperties": false,
+      "properties": {
+        "_type": {
+          "type": "string",
+          "const": "https://in-toto.io/Statement/v1"
+        },
+        "subject": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "digest"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "const": "workspace-snapshot"
+              },
+              "digest": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 1,
+                "additionalProperties": false,
+                "properties": {
+                  "gitTree": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "Git-compatible SHA-1 tree SHA matching `<pull_request.head.sha>^{tree}`."
+                  },
+                  "gitTreeSha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "Git-compatible SHA-256 tree SHA for SHA-256 Git repositories."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "predicateType": {
+          "type": "string",
+          "const": "https://semel.dev/attestation/hardware-execution/v1"
+        },
+        "predicate": {
+          "$ref": "#/$defs/HardwareExecutionPredicateV1"
+        }
+      }
+    },
+    "HardwareExecutionPredicateV1": {
+      "title": "Semel Hardware Execution Predicate v1",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "ci_spec_hash",
+        "container",
+        "execution",
+        "identity",
+        "hardware"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "ci_spec_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Canonical per-job CI specification SHA-256 hash."
+        },
+        "container": {
+          "type": "object",
+          "required": ["image_digest", "platform", "runtime_driver", "snapshot_isolated"],
+          "additionalProperties": false,
+          "properties": {
+            "image_digest": {
+              "type": "string",
+              "pattern": "^.+@sha256:[0-9a-f]{64}$"
+            },
+            "platform": {
+              "type": "string",
+              "enum": ["linux/arm64", "linux/amd64"]
+            },
+            "runtime_driver": {
+              "type": "string",
+              "enum": ["apple-container", "colima", "linux-docker", "linux-podman"]
+            },
+            "snapshot_isolated": {
+              "type": "boolean",
+              "const": true,
+              "description": "Asserts immutable container-local Linux snapshot execution without host working-tree bind mounts or host container sockets."
+            }
+          }
+        },
+        "execution": {
+          "type": "object",
+          "required": ["secret_tier", "exit_code", "started_at", "finished_at", "sealed_at"],
+          "additionalProperties": false,
+          "properties": {
+            "secret_tier": {
+              "type": "string",
+              "enum": ["Tier-1A", "Tier-1B"]
+            },
+            "exit_code": {
+              "type": "integer",
+              "const": 0
+            },
+            "started_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "finished_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "sealed_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Authoritative notary UTC timestamp checked against 24h max age and 60s clock-skew tolerance."
+            }
+          }
+        },
+        "identity": {
+          "type": "object",
+          "required": ["device_id", "human_identity", "agent_harness_id"],
+          "additionalProperties": false,
+          "properties": {
+            "device_id": {
+              "type": "string",
+              "pattern": "^dev_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "human_identity": {
+              "type": "string",
+              "description": "Notary-owned identity binding (enrolled human identity or `unenrolled:<device_id>` fallback; never read from git config)."
+            },
+            "agent_harness_id": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "Informational metadata identifying the invoking harness (`cli`, `claude-code`, `codex-cli`, `cursor`, `opencode`)."
+            }
+          }
+        },
+        "hardware": {
+          "type": "object",
+          "required": ["attestation_format", "root_key_fingerprint", "key_algorithm"],
+          "properties": {
+            "attestation_format": {
+              "type": "string",
+              "enum": [
+                "apple_se_delegation_v1",
+                "linux_tpm2_v1",
+                "tee_enclave_v1"
+              ],
+              "description": "Discriminates hardware evidence structure; `tee_enclave_v1` reserves future remote TEE attestation support."
+            },
+            "root_key_fingerprint": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "description": "`sha256:` + lowercase hex SHA-256 of the root Device Identity SPKI DER bytes."
+            },
+            "key_algorithm": {
+              "type": "string",
+              "const": "ES256"
+            },
+            "session_delegation": {
+              "$ref": "#/$defs/AppleSEDelegationV1"
+            },
+            "tpm2_evidence": {
+              "$ref": "#/$defs/LinuxTPM2EvidenceV1"
+            },
+            "tee_evidence": {
+              "type": "object",
+              "description": "Reserved optional extension object for remote TEE attestation documents (`attestation_format == tee_enclave_v1`)."
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "attestation_format": { "const": "apple_se_delegation_v1" } }
+              },
+              "then": {
+                "required": ["session_delegation"]
+              }
+            },
+            {
+              "if": {
+                "properties": { "attestation_format": { "const": "linux_tpm2_v1" } }
+              },
+              "then": {
+                "required": ["tpm2_evidence"]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "AppleSEDelegationV1": {
+      "title": "macOS Secure Enclave Two-Tier Session Delegation Evidence",
+      "type": "object",
+      "required": [
+        "session_id",
+        "session_public_key_pem",
+        "issued_at",
+        "expires_at",
+        "auth_method",
+        "delegation_payload_b64",
+        "root_signature_b64"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "pattern": "^ses_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "session_public_key_pem": {
+          "type": "string",
+          "description": "PEM-encoded SPKI public key of the ephemeral Secure Enclave P-256 session key that signed the outer DSSE envelope."
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Must satisfy `3600 <= (expires_at - issued_at) <= 28800` seconds and `issued_at <= sealed_at <= expires_at`."
+        },
+        "auth_method": {
+          "type": "string",
+          "enum": ["touch_id", "login_password"]
+        },
+        "delegation_payload_b64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "RFC 4648 standard Base64 UTF-8 JSON delegation certificate payload signed by the root Secure Enclave key."
+        },
+        "root_signature_b64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "RFC 4648 standard Base64 ASN.1 DER ECDSA P-256 SHA-256 signature by the enrolled root Secure Enclave key over `delegation_payload_b64` decoded bytes."
+        }
+      }
+    },
+    "LinuxTPM2EvidenceV1": {
+      "title": "Linux TPM 2.0 Signing Key Evidence",
+      "type": "object",
+      "required": ["signing_public_key_pem", "tpm_manufacturer", "firmware_version"],
+      "additionalProperties": false,
+      "properties": {
+        "signing_public_key_pem": {
+          "type": "string",
+          "description": "PEM-encoded SPKI public key of the TPM 2.0 non-exportable ECDSA P-256 signing key. `sha256(SPKI_DER)` must equal `root_key_fingerprint`."
+        },
+        "tpm_manufacturer": {
+          "type": "string",
+          "description": "4-character ASCII vendor ID from `TPM2_GetCapability(TPM_PT_MANUFACTURER)`. Rejects simulated manufacturers in production verifiers."
+        },
+        "firmware_version": {
+          "type": "string",
+          "description": "TPM firmware version tuple from `TPM_PT_FIRMWARE_VERSION_1/2`."
+        },
+        "ek_cert_fingerprint_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Optional SHA-256 fingerprint of the TPM Endorsement Key certificate when present in NVRAM."
+        }
+      }
+    }
+  }
+}

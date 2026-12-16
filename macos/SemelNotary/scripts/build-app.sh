@@ -13,6 +13,7 @@ set -euo pipefail
 #   SEMEL_NOTARY_PROFILE         Keychain profile name for `xcrun notarytool submit`
 #   SEMEL_OUT_DIR                Output directory (default: <repo>/dist/macos)
 #   SEMEL_DEV_APPLE_CERT         Set to 1 ONLY for local Apple Development cert testing (never for distribution)
+#   SEMEL_BUILD_PROXY_FIXTURE    Set to 1 to also build (and sign if identity set) the dev.semel.proxy test fixture
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -64,6 +65,7 @@ sed "s/__SEMEL_TEAM_ID__/${TEAM_ID}/g" "${PKG_DIR}/Resources/Info.plist" > "${CO
 cp "${PKG_DIR}/Resources/dev.semel.notary.plist" "${LAUNCH_AGENTS_DIR}/dev.semel.notary.plist"
 sed "s/__SEMEL_TEAM_ID__/${TEAM_ID}/g" "${PKG_DIR}/Resources/SemelNotary.entitlements" > "${WORK_TMP}/SemelNotary.entitlements"
 cp "${PKG_DIR}/Resources/SemelCLI.entitlements" "${WORK_TMP}/SemelCLI.entitlements"
+cp "${PKG_DIR}/Resources/SemelProxyFixture.entitlements" "${WORK_TMP}/SemelProxyFixture.entitlements"
 
 if [[ -n "${SEMEL_PROVISIONING_PROFILE:-}" ]]; then
     if [[ ! -f "${SEMEL_PROVISIONING_PROFILE}" ]]; then
@@ -84,6 +86,19 @@ mkdir -p "${OUT_DIR}"
         ./cmd/semel
 )
 chmod 0755 "${OUT_DIR}/semel"
+
+BUILD_PROXY_FIXTURE="${SEMEL_BUILD_PROXY_FIXTURE:-0}"
+if [[ "${BUILD_PROXY_FIXTURE}" == "1" ]]; then
+    echo "==> Building semel-proxy-fixture (Go test fixture with build-injected Team ID)"
+    (
+        cd "${REPO_ROOT}"
+        go build -trimpath ${GO_EXTRA_FLAGS[@]+"${GO_EXTRA_FLAGS[@]}"} \
+            -ldflags "-s -w -X github.com/luke-moss-dev/semel/pkg/notaryipc.TeamID=${TEAM_ID}" \
+            -o "${OUT_DIR}/semel-proxy-fixture" \
+            ./tests/adversarial/cmd/proxy-fixture
+    )
+    chmod 0755 "${OUT_DIR}/semel-proxy-fixture"
+fi
 
 if [[ -n "${SEMEL_CODESIGN_IDENTITY:-}" ]]; then
     if [[ ! -f "${CONTENTS}/embedded.provisionprofile" ]]; then
@@ -130,6 +145,17 @@ if [[ -n "${SEMEL_CODESIGN_IDENTITY:-}" ]]; then
     verify_hardened_signature "${APP_BUNDLE}"
     codesign --verify --strict --verbose=2 "${OUT_DIR}/semel"
     verify_hardened_signature "${OUT_DIR}/semel"
+
+    if [[ "${BUILD_PROXY_FIXTURE}" == "1" ]]; then
+        echo "==> Code-signing semel-proxy-fixture (Hardened Runtime + Library Validation, dev.semel.proxy)"
+        codesign --force --options runtime,library --timestamp \
+            --identifier "dev.semel.proxy" \
+            --entitlements "${WORK_TMP}/SemelProxyFixture.entitlements" \
+            --sign "${SEMEL_CODESIGN_IDENTITY}" \
+            "${OUT_DIR}/semel-proxy-fixture"
+        codesign --verify --strict --verbose=2 "${OUT_DIR}/semel-proxy-fixture"
+        verify_hardened_signature "${OUT_DIR}/semel-proxy-fixture"
+    fi
 
     if [[ -n "${SEMEL_NOTARY_PROFILE:-}" ]]; then
         ARCHIVE="${WORK_TMP}/SemelNotary.zip"

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -106,8 +107,12 @@ func (s *Service) HandleFrame(raw []byte) (reply []byte, method string, requestI
 		}
 	case notaryipc.MethodSignHardwareQuote:
 		var p notaryipc.SignHardwareQuoteParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		if err := validateExactJSONKeys(req.Params, "nonce_b64", "purpose", "ci_spec_hash", "pcr_selection"); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignHardwareQuote params: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignHardwareQuote params: %v", err))
+		} else if p.Purpose == notaryipc.QuotePurposeDeviceEnrollment && hasJSONKey(req.Params, "ci_spec_hash") {
+			rpcErr = invalidRequestErr(requestID, "ci_spec_hash must be omitted when purpose is device_enrollment")
 		} else {
 			res, rpcErr = s.SignHardwareQuote(requestID, p)
 		}
@@ -688,6 +693,66 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+	return nil
+}
+
+func hasJSONKey(raw []byte, key string) bool {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExactJSONKeys(raw []byte, allowed ...string) error {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, k := range allowed {
+		allowedSet[k] = struct{}{}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return errors.New("expected JSON object")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		k, ok := ktok.(string)
+		if !ok {
+			return errors.New("expected string JSON key")
+		}
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("duplicate field %q", k)
+		}
+		seen[k] = struct{}{}
+		if _, ok := allowedSet[k]; !ok {
+			return fmt.Errorf("unexpected or mis-cased field %q", k)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return err
+		}
+		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			return fmt.Errorf("field %q must not be null", k)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("unexpected trailing data after JSON object")
 	}
 	return nil

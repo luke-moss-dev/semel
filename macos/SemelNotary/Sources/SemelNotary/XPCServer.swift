@@ -12,6 +12,7 @@ final class XPCServer: @unchecked Sendable {
     private let peerVerifier: XPCPeerVerifier
     private let queue: DispatchQueue
     private let peerQueue: DispatchQueue
+    private let concurrencyLimit = DispatchSemaphore(value: 32)
     private var listener: xpc_connection_t?
 
     init(
@@ -93,16 +94,21 @@ final class XPCServer: @unchecked Sendable {
     }
 
     private func handleMessage(_ message: xpc_object_t, on peer: xpc_connection_t) {
+        concurrencyLimit.wait()
+        defer { concurrencyLimit.signal() }
+
         guard let reply = xpc_dictionary_create_reply(message) else {
             return
         }
 
-        let extractedReqID = Self.extractValidRequestID(from: message)
+        var extractedReqID: String?
         let responseBytes: Data
         var cancelPeerAfterReply = false
         do {
-            // 1. Per-message kernel-bound SecCode + dynamic status + entitlement + euid verification.
+            // 1. Per-message kernel-bound SecCode + dynamic status + entitlement + euid verification
+            // must complete before parsing any payload bytes from the peer.
             let caller = try peerVerifier.verify(message: message, connection: peer)
+            extractedReqID = Self.extractValidRequestID(from: message)
 
             // 2. Verify XPC dictionary framing: protocol_version == 1 and payload <= 65536 bytes.
             let version = xpc_dictionary_get_uint64(message, "protocol_version")

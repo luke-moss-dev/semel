@@ -283,8 +283,12 @@ func VerifyHardwareQuote(quoteJSON []byte, trustedPubKey *ecdsa.PublicKey, opts 
 		return nil, fmt.Errorf("quote issued_at %s exceeds future clock-skew tolerance %s", issuedAt.UTC().Format(time.RFC3339), maxSkew)
 	}
 
-	// Enforce caller-supplied expected bindings.
-	if len(opts.ExpectedNonce) > 0 && !bytes.Equal(nonceBytes, opts.ExpectedNonce) {
+	// Enforce mandatory freshness nonce and caller-supplied expected bindings.
+	// Requiring ExpectedNonce fails closed against replays rewriting unsigned outer timestamps.
+	if len(opts.ExpectedNonce) < 16 || len(opts.ExpectedNonce) > 64 {
+		return nil, fmt.Errorf("expected freshness nonce must be 16..64 bytes (got %d)", len(opts.ExpectedNonce))
+	}
+	if !bytes.Equal(nonceBytes, opts.ExpectedNonce) {
 		return nil, errors.New("quote nonce does not match expected freshness nonce")
 	}
 	if opts.ExpectedPurpose != "" && q.Purpose != opts.ExpectedPurpose {

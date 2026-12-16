@@ -240,4 +240,7 @@ type ExpectedBundleBinding struct {
 	SecretTier        string
 	DeviceID          string
 	AgentHarnessID    string
+	Now               time.Time
+	RootPublicKey     *ecdsa.PublicKey
+	AllowSimulatedTPM bool
 }

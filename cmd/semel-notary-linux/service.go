@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +46,19 @@ func (s *Service) HandleFrame(raw []byte) (reply []byte, method string, requestI
 		return marshalErrorResponse("", ferr), "", "", ferr
 	}
 
+	if _, err := validateExactJSONObject(
+		raw,
+		[]string{"protocol_version", "request_id", "method", "params"},
+		[]string{"protocol_version", "request_id", "method", "params"},
+	); err != nil {
+		rerr := &notaryipc.RPCError{
+			Code:            notaryipc.CodeInvalidRequest,
+			Message:         fmt.Sprintf("decode request envelope: %v", err),
+			FallbackAllowed: false,
+		}
+		return marshalErrorResponse("", rerr), "", "", rerr
+	}
+
 	var req notaryipc.RequestEnvelope
 	if err := decodeStrictJSON(raw, &req); err != nil {
 		rerr := &notaryipc.RPCError{
@@ -72,46 +84,77 @@ func (s *Service) HandleFrame(raw []byte) (reply []byte, method string, requestI
 	switch req.Method {
 	case notaryipc.MethodGetStatus:
 		var p notaryipc.GetStatusParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		if _, err := validateExactJSONObject(req.Params, nil, nil); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode GetStatus params: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode GetStatus params: %v", err))
 		} else {
 			res, rpcErr = s.GetStatus(requestID)
 		}
 	case notaryipc.MethodExportIdentity:
 		var p notaryipc.ExportIdentityParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		if _, err := validateExactJSONObject(req.Params, []string{"auto_provision", "force_reprovision"}, nil); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode ExportIdentity params: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode ExportIdentity params: %v", err))
 		} else {
 			res, rpcErr = s.ExportIdentity(requestID, p)
 		}
 	case notaryipc.MethodUnlockSession:
 		var p notaryipc.UnlockSessionParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		fields, err := validateExactJSONObject(req.Params, []string{"ttl_seconds"}, nil)
+		if err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode UnlockSession params: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode UnlockSession params: %v", err))
+		} else if _, hasTTL := fields["ttl_seconds"]; hasTTL && p.TTLSeconds == 0 {
+			rpcErr = &notaryipc.RPCError{
+				Code:            notaryipc.CodeInvalidTTL,
+				Message:         "requested ttl_seconds 0 is outside allowed range [3600, 28800]",
+				Remediation:     "Pass `--ttl` between `1h` and `8h` (default `4h`).",
+				FallbackAllowed: false,
+				RequestID:       requestID,
+			}
 		} else {
 			res, rpcErr = s.UnlockSession(requestID, p)
 		}
 	case notaryipc.MethodLockSession:
 		var p notaryipc.LockSessionParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		if _, err := validateExactJSONObject(req.Params, nil, nil); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode LockSession params: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode LockSession params: %v", err))
 		} else {
 			res, rpcErr = s.LockSession(requestID)
 		}
 	case notaryipc.MethodSignProofBundle:
 		var p notaryipc.SignProofBundleParams
-		if err := decodeStrictJSON(req.Params, &p); err != nil {
+		fields, err := validateExactJSONObject(req.Params, []string{"statement_input"}, []string{"statement_input"})
+		if err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignProofBundle params: %v", err))
+		} else if _, err := validateExactJSONObject(
+			fields["statement_input"],
+			statementInputRequiredFields,
+			statementInputRequiredFields,
+		); err != nil {
+			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignProofBundle statement_input: %v", err))
+		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignProofBundle params: %v", err))
 		} else {
 			res, rpcErr = s.SignProofBundle(requestID, p)
 		}
 	case notaryipc.MethodSignHardwareQuote:
 		var p notaryipc.SignHardwareQuoteParams
-		if err := validateExactJSONKeys(req.Params, "nonce_b64", "purpose", "ci_spec_hash", "pcr_selection"); err != nil {
+		fields, err := validateExactJSONObject(
+			req.Params,
+			[]string{"nonce_b64", "purpose", "ci_spec_hash", "pcr_selection"},
+			[]string{"nonce_b64", "purpose"},
+		)
+		if err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignHardwareQuote params: %v", err))
 		} else if err := decodeStrictJSON(req.Params, &p); err != nil {
 			rpcErr = invalidRequestErr(requestID, fmt.Sprintf("decode SignHardwareQuote params: %v", err))
-		} else if p.Purpose == notaryipc.QuotePurposeDeviceEnrollment && hasJSONKey(req.Params, "ci_spec_hash") {
+		} else if _, hasSpec := fields["ci_spec_hash"]; p.Purpose == notaryipc.QuotePurposeDeviceEnrollment && hasSpec {
 			rpcErr = invalidRequestErr(requestID, "ci_spec_hash must be omitted when purpose is device_enrollment")
 		} else {
 			res, rpcErr = s.SignHardwareQuote(requestID, p)
@@ -698,20 +741,21 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
-func hasJSONKey(raw []byte, key string) bool {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return false
-	}
-	for k := range m {
-		if strings.EqualFold(k, key) {
-			return true
-		}
-	}
-	return false
+var statementInputRequiredFields = []string{
+	"tree_sha",
+	"tree_hash_algorithm",
+	"ci_spec_hash",
+	"container_digest",
+	"container_platform",
+	"secret_tier",
+	"agent_harness_id",
+	"runtime_driver",
+	"execution_started_at",
+	"execution_finished_at",
+	"exit_code",
 }
 
-func validateExactJSONKeys(raw []byte, allowed ...string) error {
+func validateExactJSONObject(raw []byte, allowed, required []string) (map[string]json.RawMessage, error) {
 	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, k := range allowed {
 		allowedSet[k] = struct{}{}
@@ -719,43 +763,48 @@ func validateExactJSONKeys(raw []byte, allowed ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return errors.New("expected JSON object")
+		return nil, errors.New("expected JSON object")
 	}
-	seen := make(map[string]struct{})
+	fields := make(map[string]json.RawMessage, len(allowed))
 	for dec.More() {
 		ktok, err := dec.Token()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		k, ok := ktok.(string)
 		if !ok {
-			return errors.New("expected string JSON key")
+			return nil, errors.New("expected string JSON key")
 		}
-		if _, dup := seen[k]; dup {
-			return fmt.Errorf("duplicate field %q", k)
+		if _, dup := fields[k]; dup {
+			return nil, fmt.Errorf("duplicate field %q", k)
 		}
-		seen[k] = struct{}{}
 		if _, ok := allowedSet[k]; !ok {
-			return fmt.Errorf("unexpected or mis-cased field %q", k)
+			return nil, fmt.Errorf("unexpected or mis-cased field %q", k)
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
-			return err
+			return nil, err
 		}
 		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
-			return fmt.Errorf("field %q must not be null", k)
+			return nil, fmt.Errorf("field %q must not be null", k)
 		}
+		fields[k] = val
 	}
 	if _, err := dec.Token(); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return errors.New("unexpected trailing data after JSON object")
+		return nil, errors.New("unexpected trailing data after JSON object")
 	}
-	return nil
+	for _, reqKey := range required {
+		if _, ok := fields[reqKey]; !ok {
+			return nil, fmt.Errorf("missing required field %q", reqKey)
+		}
+	}
+	return fields, nil
 }
 
 func invalidRequestErr(requestID, msg string) *notaryipc.RPCError {
@@ -842,6 +891,9 @@ func marshalErrorResponse(requestID string, rpcErr *notaryipc.RPCError) []byte {
 	cp := *rpcErr
 	if notaryipc.IsValidRequestID(cp.RequestID) {
 		safeReqID = cp.RequestID
+	}
+	if safeReqID == "" {
+		safeReqID = notaryipc.NewRequestID()
 	}
 	cp.RequestID = safeReqID
 

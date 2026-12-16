@@ -76,9 +76,9 @@ type TPMBackend interface {
 // IsSimulatedTPM reports whether TPM_PT_MANUFACTURER or TPM_PT_VENDOR_STRING_1..4
 // identifies a software TPM emulator or simulated device.
 func IsSimulatedTPM(manufacturer, vendorString string) bool {
-	mfg := strings.ToUpper(strings.TrimSpace(manufacturer))
+	mfg := strings.ToUpper(strings.Trim(manufacturer, " \t\r\n\x00"))
 	switch mfg {
-	case "SIMU", "SWTP", "SWPT":
+	case "SIMU", "SWTP", "SWPT", "IBM":
 		return true
 	}
 

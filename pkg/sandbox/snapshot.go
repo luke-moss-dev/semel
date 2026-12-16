@@ -702,8 +702,15 @@ func checkContainedChain(repoRoot, origRelPath, target string, depth int) error 
 			curHost := filepath.Join(repoRoot, filepath.FromSlash(curRel))
 			fi, err := os.Lstat(curHost)
 			if err != nil {
-				// Dangling in-repo target; continue lexical checks on remaining segments.
-				continue
+				if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+					// Dangling in-repo target; continue lexical checks on remaining segments.
+					continue
+				}
+				return clierr.New(
+					clierr.CodeSandboxSnapshotFailed,
+					fmt.Sprintf("unable to inspect symlink chain component %q while validating %q", curRel, origRelPath),
+					"Verify filesystem permissions inside the repository and retry.",
+				).WithCause(err)
 			}
 			if fi.Mode()&os.ModeSymlink != 0 {
 				nextTarget, err := os.Readlink(curHost)

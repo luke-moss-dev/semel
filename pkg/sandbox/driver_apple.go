@@ -204,11 +204,16 @@ func (d *AppleContainerDriver) RunSnapshot(ctx context.Context, snap *SnapshotSt
 		})
 	}()
 
+	// Share a single wall-clock timeout across snapshot materialization and container execution.
+	execCtx, execCancel := context.WithTimeout(ctx, spec.Timeout)
+	defer execCancel()
+
 	// 2. Unpack snap.TarStream directly into the Linux EXT4 volume via stdin (zero host bind mounts).
 	loadArgs := []string{
 		"run",
 		"--name", loaderName,
 		"-i",
+		"--user", "0",
 		"--platform", spec.Platform,
 	}
 	if useRosetta {
@@ -223,14 +228,12 @@ func (d *AppleContainerDriver) RunSnapshot(ctx context.Context, snap *SnapshotSt
 	)
 
 	loaderCreated = true
-	loadCtx, loadCancel := context.WithTimeout(ctx, spec.Timeout)
-	loadResp, loadErr := d.runner.Run(loadCtx, CmdRequest{
+	loadResp, loadErr := d.runner.Run(execCtx, CmdRequest{
 		Name:  "container",
 		Args:  loadArgs,
 		Stdin: snap.TarStream,
 	})
-	loadTimedOut := errors.Is(loadErr, context.DeadlineExceeded) || errors.Is(loadCtx.Err(), context.DeadlineExceeded)
-	loadCancel()
+	loadTimedOut := errors.Is(loadErr, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded)
 	_ = snap.TarStream.Close()
 
 	if loadTimedOut {
@@ -314,8 +317,6 @@ func (d *AppleContainerDriver) RunSnapshot(ctx context.Context, snap *SnapshotSt
 	runArgs = append(runArgs, spec.Command...)
 
 	startedAt := time.Now().UTC()
-	execCtx, cancel := context.WithTimeout(ctx, spec.Timeout)
-	defer cancel()
 
 	containerCreated = true
 	runResp, runErr := d.runner.Run(execCtx, CmdRequest{

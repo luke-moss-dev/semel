@@ -213,6 +213,13 @@ public final class NotaryService: Sendable {
             if let purposeStr = paramsObj["purpose"] as? String,
                let recognizedPurpose = QuotePurpose(rawValue: purposeStr) {
                 try PeerPolicy.authorize(caller: caller, method: .signHardwareQuote, quotePurpose: recognizedPurpose)
+                if recognizedPurpose == .deviceEnrollment && paramsObj["ci_spec_hash"] != nil {
+                    throw NotaryError(
+                        code: .invalidRequest,
+                        message: "ci_spec_hash must be omitted when purpose is device_enrollment",
+                        fallbackAllowed: false
+                    )
+                }
             }
 
             let params = try decodeStrict(SignHardwareQuoteParams.self, from: paramsData, decoder: decoder)
@@ -241,7 +248,7 @@ public final class NotaryService: Sendable {
         guard let resultStr = String(data: resultData, encoding: .utf8) else {
             return encodeErrorResponse(
                 requestID: requestID,
-                error: NotaryError(code: .invalidRequest, message: "failed to encode UTF-8 result", fallbackAllowed: true)
+                error: NotaryError(code: .invalidRequest, message: "failed to encode UTF-8 result", fallbackAllowed: false)
             )
         }
         let escapedReqID = jsonStringLiteral(requestID)
@@ -283,7 +290,7 @@ public final class NotaryService: Sendable {
         if let data = try? encoder.encode(env) {
             return data
         }
-        let fallback = #"{"protocol_version":1,"request_id":\#(jsonStringLiteral(requestID)),"ok":false,"error":{"code":"SEMEL_NOTARY_INVALID_REQUEST","message":"internal error encoding response","fallback_allowed":true,"request_id":\#(jsonStringLiteral(requestID))}}"#
+        let fallback = #"{"protocol_version":1,"request_id":\#(jsonStringLiteral(requestID)),"ok":false,"error":{"code":"SEMEL_NOTARY_INVALID_REQUEST","message":"internal error encoding response","fallback_allowed":false,"request_id":\#(jsonStringLiteral(requestID))}}"#
         return Data(fallback.utf8)
     }
 

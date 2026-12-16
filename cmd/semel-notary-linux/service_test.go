@@ -694,6 +694,58 @@ func TestServiceUnlockFirstIdempotentExportAndForceReprovisionRecovery(t *testin
 		if strings.Contains(string(reply), strings.Repeat("z", 100)) {
 			t.Fatalf("oversized invalid request_id must never be echoed into error response")
 		}
+		var errEnv notaryipc.ResponseEnvelope
+		if err := json.Unmarshal(reply, &errEnv); err != nil {
+			t.Fatalf("unmarshal error reply: %v", err)
+		}
+		if !notaryipc.IsValidRequestID(errEnv.RequestID) || errEnv.Error == nil || !notaryipc.IsValidRequestID(errEnv.Error.RequestID) {
+			t.Fatalf("expected valid generated req_<uuidv7> in malformed-frame reply, got %+v", errEnv)
+		}
+	})
+
+	t.Run("strict_sign_proof_bundle_exit_code_and_unlock_zero_ttl_rejected", func(t *testing.T) {
+		backend := newFakeTPMBackend()
+		svc := NewService(backend, NewStateStore(filepath.Join(t.TempDir(), "state.json")), time.Now, nil)
+
+		basePrefix := `{"tree_sha":"` + strings.Repeat("a", 40) + `","tree_hash_algorithm":"git-sha1","ci_spec_hash":"sha256:` + strings.Repeat("b", 64) + `","container_digest":"ghcr.io/acme/ci@sha256:` + strings.Repeat("c", 64) + `","container_platform":"linux/amd64","secret_tier":"Tier-1A","agent_harness_id":"cli","runtime_driver":"linux-docker","execution_started_at":"2026-12-16T12:00:00Z","execution_finished_at":"2026-12-16T12:00:10Z"`
+		for _, badStmt := range []string{
+			basePrefix + `}`,
+			basePrefix + `,"exit_code":null}`,
+			basePrefix + `,"EXIT_CODE":0}`,
+			basePrefix + `,"exit_code":1,"exit_code":0}`,
+		} {
+			frame := []byte(`{"protocol_version":1,"request_id":"` + notaryipc.NewRequestID() + `","method":"SignProofBundle","params":{"statement_input":` + badStmt + `}}`)
+			_, _, _, rerr := svc.HandleFrame(frame)
+			if rerr == nil || rerr.Code != notaryipc.CodeInvalidRequest || rerr.FallbackAllowed {
+				t.Fatalf("expected non-fallback %s for malformed statement_input %s, got %+v", notaryipc.CodeInvalidRequest, badStmt, rerr)
+			}
+		}
+
+		// Explicit ttl_seconds: 0 must be rejected with SEMEL_NOTARY_INVALID_TTL (matching macOS).
+		unlockFrame := []byte(`{"protocol_version":1,"request_id":"` + notaryipc.NewRequestID() + `","method":"UnlockSession","params":{"ttl_seconds":0}}`)
+		_, _, _, rerr := svc.HandleFrame(unlockFrame)
+		if rerr == nil || rerr.Code != notaryipc.CodeInvalidTTL || rerr.FallbackAllowed {
+			t.Fatalf("expected non-fallback %s for explicit ttl_seconds=0, got %+v", notaryipc.CodeInvalidTTL, rerr)
+		}
+
+		// Simulated TPM detection must strip NUL padding and reject bare IBM manufacturer IDs.
+		for _, tc := range []struct {
+			mfg, vendor string
+			want        bool
+		}{
+			{"IBM\x00", "", true},
+			{"IBM\x00", "TPM 2.0", true},
+			{"IBM ", "", true},
+			{"SIMU", "", true},
+			{"SWTP", "", true},
+			{"SWPT", "", true},
+			{"IFX\x00", "SLB9670", false},
+			{"NTC\x00", "NPCT750", false},
+		} {
+			if got := IsSimulatedTPM(tc.mfg, tc.vendor); got != tc.want {
+				t.Fatalf("IsSimulatedTPM(%q, %q) = %v, want %v", tc.mfg, tc.vendor, got, tc.want)
+			}
+		}
 	})
 
 	t.Run("explicit_empty_ci_spec_hash_rejected_on_device_enrollment", func(t *testing.T) {

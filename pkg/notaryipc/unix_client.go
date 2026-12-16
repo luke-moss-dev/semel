@@ -134,11 +134,6 @@ func unixRoundTrip(ctx context.Context, socketPath string, payload []byte, timeo
 	}
 	defer func() { _ = conn.Close() }()
 
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-	})
-	defer stop()
-
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, &RPCError{
 			Code:            CodeUnreachable,
@@ -147,6 +142,14 @@ func unixRoundTrip(ctx context.Context, socketPath string, payload []byte, timeo
 			FallbackAllowed: true,
 			Retryable:       true,
 		}
+	}
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stop()
+	if ctx.Err() != nil {
+		_ = conn.SetDeadline(time.Now())
 	}
 
 	if err := WriteFrame(conn, payload); err != nil {

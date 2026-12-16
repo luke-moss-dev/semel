@@ -248,7 +248,7 @@ func ValidateSignProofBundleParams(p SignProofBundleParams, requestID string) *R
 	if !sha256PrefixedPattern.MatchString(in.CISpecHash) {
 		return invalid("ci_spec_hash must match sha256:<64-lowercase-hex>")
 	}
-	if !imageDigestPattern.MatchString(in.ContainerDigest) {
+	if strings.HasPrefix(in.ContainerDigest, "-") || !imageDigestPattern.MatchString(in.ContainerDigest) {
 		return invalid("container_digest must include a pinned @sha256:<64-lowercase-hex> digest")
 	}
 	if in.ContainerPlatform != "linux/arm64" && in.ContainerPlatform != "linux/amd64" {
@@ -328,7 +328,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         fmt.Sprintf("notary returned unsupported protocol_version %d", resp.ProtocolVersion),
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}
@@ -336,7 +336,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         fmt.Sprintf("notary response request_id %q does not match %q", resp.RequestID, expectedRequestID),
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}
@@ -345,7 +345,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 			return &RPCError{
 				Code:            CodeInvalidRequest,
 				Message:         "notary returned ok=true alongside an error object",
-				FallbackAllowed: true,
+				FallbackAllowed: false,
 				RequestID:       expectedRequestID,
 			}
 		}
@@ -353,7 +353,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 			return &RPCError{
 				Code:            CodeInvalidRequest,
 				Message:         "notary returned ok=true with missing or non-object result",
-				FallbackAllowed: true,
+				FallbackAllowed: false,
 				RequestID:       expectedRequestID,
 			}
 		}
@@ -363,7 +363,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         "notary returned ok=false alongside a non-null result",
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}
@@ -371,7 +371,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         "notary returned ok=false with missing error object",
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}
@@ -379,7 +379,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         fmt.Sprintf("notary returned invalid error code %q", resp.Error.Code),
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}
@@ -387,7 +387,7 @@ func ValidateResponse(resp ResponseEnvelope, expectedRequestID string) *RPCError
 		return &RPCError{
 			Code:            CodeInvalidRequest,
 			Message:         "notary returned ok=false with empty error message",
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 			RequestID:       expectedRequestID,
 		}
 	}

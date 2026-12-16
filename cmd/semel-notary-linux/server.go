@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/luke-moss-dev/semel/pkg/notaryipc"
@@ -77,8 +78,11 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 }
 
+var socketUmaskMu sync.Mutex
+
 // Listen binds the AF_UNIX socket, removes any stale socket file safely, and applies
-// group ownership (when configured, failing closed on error) and 0660 permissions
+// group ownership (when configured, skipping chown when the socket already inherits
+// the target GID so seccomp filters denying @chown succeed) and 0660 permissions
 // for kernel DAC enforcement.
 func (s *Server) Listen() error {
 	dir := filepath.Dir(s.socketPath)
@@ -97,7 +101,11 @@ func (s *Server) Listen() error {
 		return fmt.Errorf("stat socket path %s: %w", s.socketPath, err)
 	}
 
+	socketUmaskMu.Lock()
+	oldMask := syscall.Umask(0o077)
 	ln, err := net.Listen("unix", s.socketPath)
+	syscall.Umask(oldMask)
+	socketUmaskMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("listen on unix socket %s: %w", s.socketPath, err)
 	}
@@ -117,9 +125,17 @@ func (s *Server) Listen() error {
 			cleanup()
 			return fmt.Errorf("parse GID %q for socket group %q: %w", grp.Gid, s.socketGroup, err)
 		}
-		if err := os.Chown(s.socketPath, -1, gid); err != nil {
-			cleanup()
-			return fmt.Errorf("chown socket %s to group %q (gid %d): %w", s.socketPath, s.socketGroup, gid, err)
+		needsChown := true
+		if fi, serr := os.Lstat(s.socketPath); serr == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Gid == uint32(gid) {
+				needsChown = false
+			}
+		}
+		if needsChown {
+			if err := os.Chown(s.socketPath, -1, gid); err != nil {
+				cleanup()
+				return fmt.Errorf("chown socket %s to group %q (gid %d): %w", s.socketPath, s.socketGroup, gid, err)
+			}
 		}
 	}
 

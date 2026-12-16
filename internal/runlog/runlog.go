@@ -30,6 +30,7 @@ type Options struct {
 // RunRecord captures local per-run timing and execution diagnostics.
 type RunRecord struct {
 	RequestID      string
+	DeviceID       string
 	Runtime        string
 	Platform       string
 	RuntimeProbeMs int64
@@ -157,6 +158,9 @@ func (l *Logger) LogRun(rec RunRecord) {
 		slog.Int("snapshot_files", rec.SnapshotFiles),
 		slog.Int("exit_code", rec.ExitCode),
 	}
+	if rec.DeviceID != "" {
+		attrs = append(attrs, slog.String("device_id", rec.DeviceID))
+	}
 	if rec.ErrorCode != "" {
 		attrs = append(attrs, slog.String("error_code", rec.ErrorCode))
 	}
@@ -187,6 +191,9 @@ func (l *Logger) LogOnboarding(rec OnboardingRecord) {
 	}
 	if rec.UnlockDurationMs > 0 || (rec.Action == "unlock" && rec.ErrorCode == "") {
 		attrs = append(attrs, slog.Int64("unlock_duration_ms", rec.UnlockDurationMs))
+	}
+	if rec.DeviceID != "" {
+		attrs = append(attrs, slog.String("device_id", rec.DeviceID))
 	}
 	if rec.ErrorCode != "" {
 		attrs = append(attrs, slog.String("error_code", rec.ErrorCode))

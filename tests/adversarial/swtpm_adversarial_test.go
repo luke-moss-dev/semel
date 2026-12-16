@@ -317,7 +317,10 @@ func TestAdversarialSWTPMRealNotaryBundlesQuotesAndProdRejection(t *testing.T) {
 	}
 	tamperedQuote.TPMPCRValues["0"] = strings.Repeat("f", 64)
 	tamperedJSON, _ := json.Marshal(tamperedQuote)
-	if _, err := attest.VerifyHardwareQuote(tamperedJSON, akPub, attest.QuoteVerifyOptions{Now: time.Now().UTC()}); err == nil {
+	if _, err := attest.VerifyHardwareQuote(tamperedJSON, akPub, attest.QuoteVerifyOptions{
+		Now:           time.Now().UTC(),
+		ExpectedNonce: nonce,
+	}); err == nil {
 		t.Fatalf("ADVERSARIAL BYPASS: tampered PCR value on real swtpm quote accepted")
 	}
 

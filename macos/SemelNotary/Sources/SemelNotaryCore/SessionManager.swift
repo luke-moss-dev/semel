@@ -32,6 +32,7 @@ public final class SessionManager: @unchecked Sendable {
     private let stateStore: NotaryStateStore
     private let clock: any NotaryClock
     private let lock = NSLock()
+    private let unlockLock = NSLock()
 
     private var activeSession: StoredSession?
     private var lastSessionExpired: Bool = false
@@ -54,13 +55,28 @@ public final class SessionManager: @unchecked Sendable {
 
         pruneIfExpiredLocked()
 
-        guard let state = try stateStore.load(), let _ = try keyProvider.loadRootKey() else {
+        guard let state = try stateStore.load() else {
             return GetStatusResult(
                 platform: "darwin",
                 hardwareBackend: .appleSecureEnclave,
                 deviceID: "",
                 keyProvisioned: false,
                 sessionState: .unprovisioned,
+                sessionID: nil,
+                sessionExpiresAt: nil,
+                authMethod: AuthMethod.none,
+                simulated: false
+            )
+        }
+
+        guard let rootKey = try keyProvider.loadRootKey(),
+              rootKey.fingerprintSHA256 == state.rootKeyFingerprint else {
+            return GetStatusResult(
+                platform: "darwin",
+                hardwareBackend: .appleSecureEnclave,
+                deviceID: state.deviceID,
+                keyProvisioned: false,
+                sessionState: .error,
                 sessionID: nil,
                 sessionExpiresAt: nil,
                 authMethod: AuthMethod.none,
@@ -149,6 +165,10 @@ public final class SessionManager: @unchecked Sendable {
         }
 
         let startNs = clock.monotonicUptimeNanoseconds()
+
+        // Serialize interactive unlock prompts so concurrent CLI invocations do not collide on LAContext.
+        unlockLock.lock()
+        defer { unlockLock.unlock() }
 
         // Ensure permanent Secure Enclave root key is provisioned before prompting.
         let (state, rootKey): (NotaryState, any HardwareSigningKey) = try {
@@ -296,25 +316,28 @@ public final class SessionManager: @unchecked Sendable {
         autoProvision: Bool,
         forceReprovision: Bool
     ) throws -> (NotaryState, any HardwareSigningKey) {
-        let existingState = try stateStore.load()
-        if !forceReprovision, let existingState {
-            guard let existingKey = try keyProvider.loadRootKey() else {
-                throw NotaryError(
-                    code: .invalidRequest,
-                    message: "notary-state.json exists but the Secure Enclave root key is missing from Keychain",
-                    remediation: "Re-export with `--force-reprovision` to provision a replacement hardware identity and re-enroll it.",
-                    fallbackAllowed: true
-                )
+        var existingState: NotaryState?
+        if !forceReprovision {
+            existingState = try stateStore.load()
+            if let existingState {
+                guard let existingKey = try keyProvider.loadRootKey() else {
+                    throw NotaryError(
+                        code: .invalidRequest,
+                        message: "notary-state.json exists but the Secure Enclave root key is missing from Keychain",
+                        remediation: "Re-export with `--force-reprovision` to provision a replacement hardware identity and re-enroll it.",
+                        fallbackAllowed: false
+                    )
+                }
+                guard existingKey.fingerprintSHA256 == existingState.rootKeyFingerprint else {
+                    throw NotaryError(
+                        code: .invalidRequest,
+                        message: "stored notary-state.json root_key_fingerprint does not match Secure Enclave root key",
+                        remediation: "Re-export with `--force-reprovision` to create a fresh hardware identity and re-enroll it.",
+                        fallbackAllowed: false
+                    )
+                }
+                return (existingState, existingKey)
             }
-            guard existingKey.fingerprintSHA256 == existingState.rootKeyFingerprint else {
-                throw NotaryError(
-                    code: .invalidRequest,
-                    message: "stored notary-state.json root_key_fingerprint does not match Secure Enclave root key",
-                    remediation: "Re-export with `--force-reprovision` to create a fresh hardware identity and re-enroll it.",
-                    fallbackAllowed: true
-                )
-            }
-            return (existingState, existingKey)
         }
 
         guard autoProvision || forceReprovision else {
@@ -322,7 +345,7 @@ public final class SessionManager: @unchecked Sendable {
                 code: .invalidRequest,
                 message: "hardware device identity is not provisioned and auto_provision is false",
                 remediation: "Run `semel identity export` to provision a Secure Enclave root key.",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
 

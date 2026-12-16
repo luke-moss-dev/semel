@@ -34,7 +34,8 @@ public enum DSSEBuilder {
         guard WireEncoding.isValidSHA256Prefixed(input.ciSpecHash) else {
             throw invalid("ci_spec_hash must match sha256:<64-lowercase-hex>")
         }
-        guard input.containerDigest.range(of: "^[^\\s@]+@sha256:[0-9a-f]{64}$", options: .regularExpression) != nil else {
+        guard !input.containerDigest.hasPrefix("-"),
+              input.containerDigest.range(of: "^[^\\s@]+@sha256:[0-9a-f]{64}$", options: .regularExpression) != nil else {
             throw invalid("container_digest must include a pinned @sha256:<64-lowercase-hex> digest")
         }
         guard input.containerPlatform == "linux/arm64" || input.containerPlatform == "linux/amd64" else {

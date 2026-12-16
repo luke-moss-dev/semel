@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -168,7 +169,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 	if useNotary {
 		st, err := app.deps.Notary.GetStatus(notaryCtx)
 		if err != nil {
-			mapped := mapNotaryError(err, app.requestID, goos)
+			mapped := mapNotaryError(err, app.requestID, goos, false)
 			logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
 			return mapped
 		}
@@ -183,7 +184,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			})
 			cancel()
 			if uerr != nil {
-				mapped := mapNotaryError(uerr, app.requestID, goos)
+				mapped := mapNotaryError(uerr, app.requestID, goos, goos == "darwin")
 				logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, mapped)
 				return mapped
 			}
@@ -247,7 +248,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		return err
 	}
 
-	if sel.FallbackNotice != "" {
+	if sel.FallbackNotice != "" && app.ui.IsTTYStderr {
 		app.ui.RenderNotice("runtime fallback", sel.FallbackNotice)
 	}
 	app.ui.RenderRunHeader(cliui.RunHeader{
@@ -284,9 +285,15 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		Stdout:      containerStdout,
 		Stderr:      containerStderr,
 	})
+	// Release the container concurrency slot immediately once the container terminates so
+	// subsequent runs are not starved during a 60-second mid-run re-auth wait or proof signing.
+	_ = slot.Release()
 	if err != nil {
 		logRunFailure(app, string(sel.Driver), platformRes.Platform, health.ProbeDurationMs, err)
 		return err
+	}
+	if sel.FallbackNotice != "" && !app.ui.IsTTYStderr {
+		app.ui.RenderNotice("runtime fallback", sel.FallbackNotice)
 	}
 
 	// 5. Emit Rosetta AVX2 diagnostic hint if an amd64 container hit SIGILL (exit 132).
@@ -318,6 +325,9 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 		}
 		if finishedAt.IsZero() {
 			finishedAt = app.deps.Clock().UTC()
+		}
+		if finishedAt.Before(startedAt) {
+			finishedAt = startedAt
 		}
 		harness := rf.harness
 		if harness == "" {
@@ -356,7 +366,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 				})
 				cancel()
 				if uerr != nil {
-					mapped := mapNotaryError(uerr, app.requestID, goos)
+					mapped := mapNotaryError(uerr, app.requestID, goos, true)
 					logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 					return mapped
 				}
@@ -372,15 +382,36 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 
 				signRes, serr = app.deps.Notary.SignProofBundle(notaryCtx, signParams)
 				if serr != nil {
-					mapped := mapNotaryError(serr, app.requestID, goos)
+					mapped := mapNotaryError(serr, app.requestID, goos, false)
 					logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 					return mapped
 				}
 			} else {
-				mapped := mapNotaryError(serr, app.requestID, goos)
+				mapped := mapNotaryError(serr, app.requestID, goos, false)
 				logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
 				return mapped
 			}
+		}
+
+		var rootPub *ecdsa.PublicKey
+		if expRes, eerr := app.deps.Notary.ExportIdentity(notaryCtx, notaryipc.ExportIdentityParams{
+			AutoProvision: notaryipc.BoolPtr(false),
+		}); eerr != nil {
+			mapped := mapNotaryError(eerr, app.requestID, goos, false)
+			logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, mapped)
+			return mapped
+		} else if expRes != nil && strings.TrimSpace(expRes.RootPublicKeyPEM) != "" {
+			parsedPub, _, perr := attest.ParsePublicKeyPEM(expRes.RootPublicKeyPEM)
+			if perr != nil {
+				err := clierr.New(
+					clierr.CodeProofInvalid,
+					fmt.Sprintf("notary returned an invalid root_public_key_pem: %v", perr),
+					"Verify the hardware notary service version and retry.",
+				).WithRequestID(app.requestID).WithCause(perr)
+				logRunFailure(app, string(driverExec), platformExec, health.ProbeDurationMs, err)
+				return err
+			}
+			rootPub = parsedPub
 		}
 
 		bundleBytes, merr := json.Marshal(signRes.DSSEEnvelope)
@@ -404,6 +435,8 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 			SecretTier:        "Tier-1A",
 			DeviceID:          notaryDeviceID,
 			AgentHarnessID:    harness,
+			Now:               app.deps.Clock().UTC(),
+			RootPublicKey:     rootPub,
 		}); verr != nil {
 			err := clierr.New(
 				clierr.CodeProofInvalid,
@@ -453,6 +486,7 @@ func executeRun(cmd *cobra.Command, args []string, app *appContext, rf runFlags)
 	if logger := app.openLog(); logger != nil {
 		logger.LogRun(runlog.RunRecord{
 			RequestID:      app.requestID,
+			DeviceID:       notaryDeviceID,
 			Runtime:        string(driverExec),
 			Platform:       platformExec,
 			RuntimeProbeMs: health.ProbeDurationMs,
@@ -616,6 +650,13 @@ func parseEnvInt(raw string, def int, name string) (int, error) {
 	v, err := parseEnvInt64(raw, int64(def), name)
 	if err != nil {
 		return 0, err
+	}
+	if v > 64 {
+		return 0, clierr.New(
+			clierr.CodeSandboxInvalidSpec,
+			fmt.Sprintf("%s value %d exceeds maximum supported limit 64", name, v),
+			fmt.Sprintf("Set %s to an integer between 1 and 64.", name),
+		)
 	}
 	return int(v), nil
 }

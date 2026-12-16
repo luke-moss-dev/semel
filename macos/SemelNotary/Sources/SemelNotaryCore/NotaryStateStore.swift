@@ -77,7 +77,7 @@ public final class NotaryStateStore: @unchecked Sendable {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "corrupted notary state metadata file: \(error.localizedDescription)",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
 
@@ -85,28 +85,28 @@ public final class NotaryStateStore: @unchecked Sendable {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "unsupported notary state schema_version \(state.schemaVersion) (expected \(NotaryState.currentSchemaVersion))",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
         guard WireEncoding.isValidPrefixedUUIDv7(state.deviceID, prefix: "dev_") else {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "invalid device_id in notary state metadata file",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
         guard WireEncoding.isValidSHA256Prefixed(state.rootKeyFingerprint) else {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "invalid root_key_fingerprint in notary state metadata file",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
         guard WireEncoding.parseRFC3339(state.provisionedAt) != nil else {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "invalid provisioned_at timestamp in notary state metadata file",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
         return state
@@ -148,7 +148,7 @@ public final class NotaryStateStore: @unchecked Sendable {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "failed to open notary state metadata file (errno \(errNo))",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
         defer { close(fd) }
@@ -162,7 +162,7 @@ public final class NotaryStateStore: @unchecked Sendable {
                 throw NotaryError(
                     code: .invalidRequest,
                     message: "failed to read notary state metadata file (errno \(errno))",
-                    fallbackAllowed: true
+                    fallbackAllowed: false
                 )
             }
             if n == 0 {
@@ -173,7 +173,7 @@ public final class NotaryStateStore: @unchecked Sendable {
                 throw NotaryError(
                     code: .invalidRequest,
                     message: "notary state metadata file exceeds maximum allowed size",
-                    fallbackAllowed: true
+                    fallbackAllowed: false
                 )
             }
         }
@@ -191,7 +191,7 @@ public final class NotaryStateStore: @unchecked Sendable {
             throw NotaryError(
                 code: .invalidRequest,
                 message: "failed to create temporary state file (errno \(errNo))",
-                fallbackAllowed: true
+                fallbackAllowed: false
             )
         }
 
@@ -204,7 +204,7 @@ public final class NotaryStateStore: @unchecked Sendable {
         }
 
         guard fchmod(fd, 0o600) == 0 else {
-            throw NotaryError(code: .invalidRequest, message: "failed to enforce 0600 permissions on notary state file", fallbackAllowed: true)
+            throw NotaryError(code: .invalidRequest, message: "failed to enforce 0600 permissions on notary state file", fallbackAllowed: false)
         }
 
         try data.withUnsafeBytes { rawBuf in
@@ -214,18 +214,18 @@ public final class NotaryStateStore: @unchecked Sendable {
                 let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
                 if n < 0 {
                     if errno == EINTR { continue }
-                    throw NotaryError(code: .invalidRequest, message: "failed to write notary state file (errno \(errno))", fallbackAllowed: true)
+                    throw NotaryError(code: .invalidRequest, message: "failed to write notary state file (errno \(errno))", fallbackAllowed: false)
                 }
                 offset += n
             }
         }
 
         guard fsync(fd) == 0 else {
-            throw NotaryError(code: .invalidRequest, message: "failed to fsync notary state file (errno \(errno))", fallbackAllowed: true)
+            throw NotaryError(code: .invalidRequest, message: "failed to fsync notary state file (errno \(errno))", fallbackAllowed: false)
         }
 
         guard rename(tmpURL.path, destination.path) == 0 else {
-            throw NotaryError(code: .invalidRequest, message: "failed to atomically replace notary state file (errno \(errno))", fallbackAllowed: true)
+            throw NotaryError(code: .invalidRequest, message: "failed to atomically replace notary state file (errno \(errno))", fallbackAllowed: false)
         }
         wroteOK = true
 

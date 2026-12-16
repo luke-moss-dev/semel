@@ -598,4 +598,49 @@ final class NotaryServiceTests: XCTestCase {
             try vectorData.write(to: outURL, options: .atomic)
         }
     }
+
+    func testNullSpecHashBrokenKeyStatusAndCorruptStateReprovision() throws {
+        // Provision and unlock first.
+        _ = service.handleRequest(frameData: try TestFixtures.makeRequestFrame(method: "ExportIdentity"), caller: TestFixtures.cliCaller)
+        _ = service.handleRequest(frameData: try TestFixtures.makeRequestFrame(method: "UnlockSession"), caller: TestFixtures.cliCaller)
+
+        // Explicit null ci_spec_hash on device_enrollment must be rejected with non-fallback INVALID_REQUEST.
+        let nonceB64 = WireEncoding.encodeBase64(Data(repeating: 0x22, count: 32))
+        let nullQuoteFrame = Data(#"{"protocol_version":1,"request_id":"\#(WireEncoding.newPrefixedUUIDv7(prefix: "req_"))","method":"SignHardwareQuote","params":{"nonce_b64":"\#(nonceB64)","purpose":"device_enrollment","ci_spec_hash":null}}"#.utf8)
+        let nullResp = try decodeResponse(service.handleRequest(frameData: nullQuoteFrame, caller: TestFixtures.cliCaller))
+        XCTAssertEqual(nullResp["ok"] as? Bool, false)
+        let nullErr = try XCTUnwrap(nullResp["error"] as? [String: Any])
+        XCTAssertEqual(nullErr["code"] as? String, NotaryErrorCode.invalidRequest.rawValue)
+        XCTAssertEqual(nullErr["fallback_allowed"] as? Bool, false)
+
+        // Missing Keychain root key with existing state file reports session_state == "error".
+        let freshKeyProvider = TestHardwareKeyProvider()
+        let brokenManager = SessionManager(
+            keyProvider: freshKeyProvider,
+            authProvider: authProvider,
+            stateStore: stateStore,
+            clock: clock
+        )
+        let brokenService = NotaryService(sessionManager: brokenManager, clock: clock)
+        let statusResp = try decodeResponse(
+            brokenService.handleRequest(frameData: try TestFixtures.makeRequestFrame(method: "GetStatus"), caller: TestFixtures.cliCaller)
+        )
+        XCTAssertEqual(statusResp["ok"] as? Bool, true)
+        let statusRes = try XCTUnwrap(statusResp["result"] as? [String: Any])
+        XCTAssertEqual(statusRes["session_state"] as? String, "error")
+        XCTAssertEqual(statusRes["key_provisioned"] as? Bool, false)
+
+        // Corrupt notary-state.json recovers cleanly via force_reprovision: true.
+        let stateURL = tempDir.appendingPathComponent("notary-state.json")
+        try Data(#"{"schema_version":1,"device_id":"corrupt"}"#.utf8).write(to: stateURL, options: .atomic)
+        let reprovResp = try decodeResponse(
+            brokenService.handleRequest(
+                frameData: try TestFixtures.makeRequestFrame(method: "ExportIdentity", params: ["force_reprovision": true]),
+                caller: TestFixtures.cliCaller
+            )
+        )
+        XCTAssertEqual(reprovResp["ok"] as? Bool, true)
+        let reprovRes = try XCTUnwrap(reprovResp["result"] as? [String: Any])
+        XCTAssertTrue(WireEncoding.isValidPrefixedUUIDv7(try XCTUnwrap(reprovRes["device_id"] as? String), prefix: "dev_"))
+    }
 }

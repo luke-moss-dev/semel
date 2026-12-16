@@ -219,7 +219,7 @@ func mapXPCStatus(status int, serviceName string, interactive bool) *RPCError {
 			Code:            CodeInvalidRequest,
 			Message:         "received a malformed or oversized XPC reply frame from SemelNotary",
 			Remediation:     "Ensure `semel` and `/Applications/SemelNotary.app` are updated to matching versions.",
-			FallbackAllowed: true,
+			FallbackAllowed: false,
 		}
 	default:
 		return &RPCError{

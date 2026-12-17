@@ -32,6 +32,7 @@ type concreteJobUnit struct {
 	WorkflowPath    string
 	JobID           string
 	Triggers        WorkflowTriggers
+	JobCondition    string
 	WorkflowEnv     map[string]string
 	DefaultShell    string
 	DefaultWorkdir  string
@@ -137,6 +138,7 @@ func expandWorkflowDocs(docs []*parsedWorkflowDoc, docsByPath map[string]*parsed
 					false,
 					expandedMatrixLeg{},
 					nil,
+					"",
 					&totalEmitted,
 				)
 				for _, item := range expanded {
@@ -175,6 +177,7 @@ func expandCallerJob(
 	hasOuterMatrix bool,
 	outerMatrixLeg expandedMatrixLeg,
 	inheritedReasons []string,
+	inheritedJobCondition string,
 	totalEmitted *int,
 ) []expandedCalleeUnit {
 	failCaller := func(reasons *reasonSet, hasMatrix bool, leg expandedMatrixLeg) []expandedCalleeUnit {
@@ -200,20 +203,25 @@ func expandCallerJob(
 	}
 
 	// Evaluate caller-level if: before expanding the callee.
+	effectiveJobCondition := inheritedJobCondition
 	if ifRaw, exists := callerJobMap["if"]; exists && ifRaw != nil {
-		if callerIsInlined {
-			cond, err := evaluateStaticIf(ifRaw, parentInputs)
-			if err != nil {
-				if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
-					callerReasons.add(ReasonUnconfiguredSecret)
+		ifKind, condExpr, err := evaluateJobIf(ifRaw, callerIsInlined, parentInputs)
+		if err != nil {
+			if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
+				callerReasons.add(ReasonUnconfiguredSecret)
+			}
+			callerReasons.add(ReasonDynamicExpressionUnsupported)
+		} else {
+			switch ifKind {
+			case jobIfStaticFalse:
+				if callerIsInlined {
+					// Statically false nested caller omits all callee jobs cleanly.
+					return nil
 				}
 				callerReasons.add(ReasonDynamicExpressionUnsupported)
-			} else if !cond {
-				// Statically false nested caller omits all callee jobs cleanly.
-				return nil
+			case jobIfDeferredPR:
+				effectiveJobCondition = combineJobConditions(effectiveJobCondition, condExpr)
 			}
-		} else {
-			validateConditionValue(ifRaw, callerReasons)
 		}
 	}
 
@@ -316,6 +324,7 @@ func expandCallerJob(
 					parentInputs,
 					parentSecretRemap,
 					callerReasons.clone(),
+					effectiveJobCondition,
 					true,
 					leg,
 					true,
@@ -341,6 +350,7 @@ func expandCallerJob(
 		parentInputs,
 		parentSecretRemap,
 		callerReasons,
+		effectiveJobCondition,
 		false,
 		expandedMatrixLeg{},
 		hasOuterMatrix,
@@ -363,6 +373,7 @@ func expandCallerInstance(
 	parentInputs map[string]any,
 	parentSecretRemap map[string]string,
 	reasons *reasonSet,
+	inheritedJobCondition string,
 	hasOwnMatrix bool,
 	ownMatrixLeg expandedMatrixLeg,
 	hasCarriedMatrix bool,
@@ -415,21 +426,28 @@ func expandCallerInstance(
 	omitted := make(map[string]bool, len(calleeDoc.JobOrder))
 	ifFailed := make(map[string]bool, len(calleeDoc.JobOrder))
 	ifSecret := make(map[string]bool, len(calleeDoc.JobOrder))
-	hasStaticTrueIf := make(map[string]bool, len(calleeDoc.JobOrder))
+	hasEvaluatedIf := make(map[string]bool, len(calleeDoc.JobOrder))
+	deferredCond := make(map[string]string, len(calleeDoc.JobOrder))
 
 	for _, calleeJobID := range calleeDoc.JobOrder {
 		calleeJob := calleeDoc.Jobs[calleeJobID]
 		if ifRaw, exists := calleeJob["if"]; exists && ifRaw != nil {
-			cond, err := evaluateStaticIf(ifRaw, resolvedInputs)
+			ifKind, condExpr, err := evaluateJobIf(ifRaw, true, resolvedInputs)
 			if err != nil {
 				ifFailed[calleeJobID] = true
 				if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
 					ifSecret[calleeJobID] = true
 				}
-			} else if !cond {
-				omitted[strings.ToLower(calleeJobID)] = true
 			} else {
-				hasStaticTrueIf[calleeJobID] = true
+				switch ifKind {
+				case jobIfStaticFalse:
+					omitted[strings.ToLower(calleeJobID)] = true
+				case jobIfStaticTrue:
+					hasEvaluatedIf[calleeJobID] = true
+				case jobIfDeferredPR:
+					hasEvaluatedIf[calleeJobID] = true
+					deferredCond[calleeJobID] = condExpr
+				}
 			}
 		}
 	}
@@ -477,11 +495,12 @@ func expandCallerInstance(
 		}
 
 		var effectiveJobMap map[string]any
-		if hasStaticTrueIf[calleeJobID] || ifFailed[calleeJobID] {
+		if hasEvaluatedIf[calleeJobID] || ifFailed[calleeJobID] {
 			effectiveJobMap = cloneJobMapWithoutIf(calleeJob)
 		} else {
 			effectiveJobMap = calleeJob
 		}
+		combinedCond := combineJobConditions(inheritedJobCondition, deferredCond[calleeJobID])
 
 		// Nested local reusable workflow call inside callee.
 		if nestedUses, hasNestedUses := effectiveJobMap["uses"]; hasNestedUses && nestedUses != nil {
@@ -499,6 +518,7 @@ func expandCallerInstance(
 				hasCarriedMatrix,
 				carriedMatrixLeg,
 				jobReasons.list(),
+				combinedCond,
 				totalEmitted,
 			)
 			for _, item := range nested {
@@ -517,6 +537,7 @@ func expandCallerInstance(
 				WorkflowPath:    rootWFPath,
 				JobID:           combinedID,
 				Triggers:        rootTriggers,
+				JobCondition:    combinedCond,
 				WorkflowEnv:     calleeDoc.Env,
 				DefaultShell:    calleeDoc.DefaultShell,
 				DefaultWorkdir:  calleeDoc.DefaultWorkdir,
@@ -1310,11 +1331,14 @@ const (
 	exprTokNot
 	exprTokLParen
 	exprTokRParen
+	exprTokComma
 	exprTokBool
 	exprTokNull
 	exprTokNumber
 	exprTokString
 	exprTokInput
+	exprTokGitHubRef
+	exprTokFunc
 )
 
 type exprToken struct {
@@ -1353,9 +1377,32 @@ func containsUnquotedExprDelimiter(s string) bool {
 	return false
 }
 
-// evaluateStaticIf evaluates a GitHub Actions job/step `if:` value strictly
-// within the static literal + inputs.<name> expression grammar. Returns an
-// error on any runtime context, function call, unknown input, or syntax error.
+func unwrapIfExpression(v string) (string, error) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return "", errors.New("empty if expression")
+	}
+	if len(s) > maxStaticExprLen {
+		return "", errors.New("if expression exceeds maximum length")
+	}
+	if strings.HasPrefix(s, "${{") {
+		closeIdx := findExprClose(s, 3)
+		if closeIdx != len(s)-2 {
+			return "", errors.New("if expression must be a single ${{ ... }} wrapper")
+		}
+		s = strings.TrimSpace(s[3:closeIdx])
+		if s == "" || containsUnquotedExprDelimiter(s) {
+			return "", errors.New("invalid nested or empty ${{ }} expression")
+		}
+	} else if containsUnquotedExprDelimiter(s) {
+		return "", errors.New("partial ${{ }} delimiters in if expression")
+	}
+	return s, nil
+}
+
+// evaluateStaticIf evaluates a GitHub Actions step `if:` value strictly within
+// the static literal + inputs.<name> expression grammar. Returns an error on
+// any runtime context, function call, unknown input, or syntax error.
 func evaluateStaticIf(raw any, inputs map[string]any) (bool, error) {
 	if raw == nil {
 		return true, nil
@@ -1372,24 +1419,9 @@ func evaluateStaticIf(raw any, inputs map[string]any) (bool, error) {
 	case float64:
 		return v != 0 && !math.IsNaN(v), nil
 	case string:
-		s := strings.TrimSpace(v)
-		if s == "" {
-			return false, errors.New("empty if expression")
-		}
-		if len(s) > maxStaticExprLen {
-			return false, errors.New("if expression exceeds maximum length")
-		}
-		if strings.HasPrefix(s, "${{") {
-			closeIdx := findExprClose(s, 3)
-			if closeIdx != len(s)-2 {
-				return false, errors.New("if expression must be a single ${{ ... }} wrapper")
-			}
-			s = strings.TrimSpace(s[3:closeIdx])
-			if s == "" || containsUnquotedExprDelimiter(s) {
-				return false, errors.New("invalid nested or empty ${{ }} expression")
-			}
-		} else if containsUnquotedExprDelimiter(s) {
-			return false, errors.New("partial ${{ }} delimiters in if expression")
+		s, err := unwrapIfExpression(v)
+		if err != nil {
+			return false, err
 		}
 		val, err := evalStaticExprString(s, inputs)
 		if err != nil {
@@ -1401,11 +1433,124 @@ func evaluateStaticIf(raw any, inputs map[string]any) (bool, error) {
 	}
 }
 
-func evalStaticExprString(expr string, inputs map[string]any) (any, error) {
+type jobIfResultKind uint8
+
+const (
+	jobIfStaticTrue jobIfResultKind = iota
+	jobIfStaticFalse
+	jobIfDeferredPR
+)
+
+// evaluateJobIf evaluates a job-level `if:` expression. Pure static conditions
+// fold immediately; safe PR branch-ref conditions referencing only
+// github.head_ref, github.base_ref, github.ref_name (and optional static
+// inputs.* plus startsWith/endsWith/contains) normalize into a canonical
+// JobCondition string evaluated at PR gate time via MatchesJobCondition.
+func evaluateJobIf(raw any, isInlined bool, inputs map[string]any) (jobIfResultKind, string, error) {
+	if raw == nil {
+		return jobIfStaticTrue, "", nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		if v {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	case int:
+		if v != 0 {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	case int64:
+		if v != 0 {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	case uint64:
+		if v != 0 {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	case float64:
+		if v != 0 && !math.IsNaN(v) {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	case string:
+		s, err := unwrapIfExpression(v)
+		if err != nil {
+			return jobIfStaticFalse, "", err
+		}
+		node, err := parseExprString(s, true)
+		if err != nil {
+			return jobIfStaticFalse, "", err
+		}
+		if isInlined {
+			if err := validateStaticExprInputs(node, inputs); err != nil {
+				return jobIfStaticFalse, "", err
+			}
+		} else if exprContainsInputs(node) {
+			return jobIfStaticFalse, "", errors.New("inputs context is not available on non-inlined jobs")
+		}
+		inlined := inlineExprInputs(node, inputs)
+		if exprContainsGitHubRef(inlined) {
+			return jobIfDeferredPR, canonicalFormatExpr(inlined), nil
+		}
+		if !isInlined && !isStaticLiteralCondition(raw) {
+			return jobIfStaticFalse, "", errors.New("non-inlined job condition without PR ref context must be static literal true")
+		}
+		if ghaTruthy(evalExprNode(inlined, nil, nil)) {
+			return jobIfStaticTrue, "", nil
+		}
+		return jobIfStaticFalse, "", nil
+	default:
+		return jobIfStaticFalse, "", fmt.Errorf("unsupported if condition type %T", raw)
+	}
+}
+
+// MatchesJobCondition evaluates a canonical job-level PR branch-ref condition
+// (from ParsedJob.JobCondition) against pull-request branch metadata. An empty
+// condition matches unconditionally.
+func MatchesJobCondition(condition string, pr PRRefContext) (bool, error) {
+	trimmed := strings.TrimSpace(condition)
+	if trimmed == "" {
+		return true, nil
+	}
+	s, err := unwrapIfExpression(trimmed)
+	if err != nil {
+		return false, err
+	}
+	node, err := parseExprString(s, true)
+	if err != nil {
+		return false, err
+	}
+	if exprContainsInputs(node) {
+		return false, errors.New("job condition contains unresolved inputs reference")
+	}
+	return ghaTruthy(evalExprNode(node, nil, &pr)), nil
+}
+
+func combineJobConditions(outer, inner string) string {
+	outer = strings.TrimSpace(outer)
+	inner = strings.TrimSpace(inner)
+	if outer == "" {
+		return inner
+	}
+	if inner == "" {
+		return outer
+	}
+	combined := "(" + outer + ") && (" + inner + ")"
+	if node, err := parseExprString(combined, true); err == nil {
+		return canonicalFormatExpr(node)
+	}
+	return combined
+}
+
+func parseExprString(expr string, allowJobPRCond bool) (*staticExprNode, error) {
 	if len(expr) > maxStaticExprLen {
 		return nil, errors.New("static expression exceeds maximum length")
 	}
-	toks, err := lexStaticExpr(expr)
+	toks, err := lexExpr(expr, allowJobPRCond)
 	if err != nil {
 		return nil, err
 	}
@@ -1417,15 +1562,23 @@ func evalStaticExprString(expr string, inputs map[string]any) (any, error) {
 	if p.peek().kind != exprTokEOF {
 		return nil, fmt.Errorf("unexpected trailing token in expression")
 	}
+	return node, nil
+}
+
+func evalStaticExprString(expr string, inputs map[string]any) (any, error) {
+	node, err := parseExprString(expr, false)
+	if err != nil {
+		return nil, err
+	}
 	// Verify every referenced input exists before evaluating so short-circuiting
 	// can never mask an undeclared input or non-static branch.
 	if err := validateStaticExprInputs(node, inputs); err != nil {
 		return nil, err
 	}
-	return evalStaticExprNode(node, inputs), nil
+	return evalExprNode(node, inputs, nil), nil
 }
 
-func lexStaticExpr(s string) ([]exprToken, error) {
+func lexExpr(s string, allowJobPRCond bool) ([]exprToken, error) {
 	var toks []exprToken
 	i := 0
 	for i < len(s) {
@@ -1444,6 +1597,12 @@ func lexStaticExpr(s string) ([]exprToken, error) {
 			i++
 		case ')':
 			toks = append(toks, exprToken{kind: exprTokRParen})
+			i++
+		case ',':
+			if !allowJobPRCond {
+				return nil, fmt.Errorf("unsupported character %q in static expression", c)
+			}
+			toks = append(toks, exprToken{kind: exprTokComma})
 			i++
 		case '|':
 			if i+1 < len(s) && s[i+1] == '|' {
@@ -1490,7 +1649,7 @@ func lexStaticExpr(s string) ([]exprToken, error) {
 				toks = append(toks, exprToken{kind: exprTokNumber, numVal: num})
 				i = nextIdx
 			} else if isIdentStart(c) {
-				tok, nextIdx, err := lexIdentOrInput(s, i)
+				tok, nextIdx, err := lexIdentOrInput(s, i, allowJobPRCond)
 				if err != nil {
 					return nil, err
 				}
@@ -1564,7 +1723,7 @@ func lexNumberLiteral(s string, start int) (float64, int, error) {
 	return num, i, nil
 }
 
-func lexIdentOrInput(s string, start int) (exprToken, int, error) {
+func lexIdentOrInput(s string, start int, allowJobPRCond bool) (exprToken, int, error) {
 	i := start
 	for i < len(s) && isIdentCont(s[i]) {
 		i++
@@ -1573,6 +1732,26 @@ func lexIdentOrInput(s string, start int) (exprToken, int, error) {
 	lower := strings.ToLower(word)
 
 	if i < len(s) && s[i] == '.' {
+		if lower == "github" && allowJobPRCond {
+			i++ // consume '.'
+			propStart := i
+			for i < len(s) && isIdentCont(s[i]) {
+				i++
+			}
+			if i == propStart {
+				return exprToken{}, start, errors.New("missing property name after 'github.'")
+			}
+			if i < len(s) && (s[i] == '.' || s[i] == '[' || s[i] == '(') {
+				return exprToken{}, start, errors.New("nested property access or call on github is not supported")
+			}
+			propLower := strings.ToLower(s[propStart:i])
+			switch propLower {
+			case "head_ref", "ref_name", "base_ref":
+				return exprToken{kind: exprTokGitHubRef, strVal: "github." + propLower}, i, nil
+			default:
+				return exprToken{}, start, fmt.Errorf("unsupported github property %q in job condition", s[propStart:i])
+			}
+		}
 		if lower != "inputs" {
 			return exprToken{}, start, fmt.Errorf("unsupported context %q in static expression", word)
 		}
@@ -1588,6 +1767,17 @@ func lexIdentOrInput(s string, start int) (exprToken, int, error) {
 			return exprToken{}, start, errors.New("nested property access or call on inputs is not supported")
 		}
 		return exprToken{kind: exprTokInput, strVal: s[nameStart:i]}, i, nil
+	}
+
+	if allowJobPRCond {
+		switch lower {
+		case "startswith":
+			return exprToken{kind: exprTokFunc, strVal: "startsWith"}, i, nil
+		case "endswith":
+			return exprToken{kind: exprTokFunc, strVal: "endsWith"}, i, nil
+		case "contains":
+			return exprToken{kind: exprTokFunc, strVal: "contains"}, i, nil
+		}
 	}
 
 	switch lower {
@@ -1623,6 +1813,8 @@ type staticExprKind uint8
 const (
 	nodeLiteral staticExprKind = iota
 	nodeInput
+	nodeGitHubRef
+	nodeFuncCall
 	nodeNot
 	nodeEq
 	nodeNeq
@@ -1760,6 +1952,30 @@ func (p *staticExprParser) parsePrimary(depth int) (*staticExprNode, error) {
 		return &staticExprNode{kind: nodeLiteral, val: tok.strVal}, nil
 	case exprTokInput:
 		return &staticExprNode{kind: nodeInput, name: tok.strVal}, nil
+	case exprTokGitHubRef:
+		return &staticExprNode{kind: nodeGitHubRef, name: tok.strVal}, nil
+	case exprTokFunc:
+		if p.peek().kind != exprTokLParen {
+			return nil, fmt.Errorf("expected '(' after function %q", tok.strVal)
+		}
+		p.next()
+		arg1, err := p.parseOr(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != exprTokComma {
+			return nil, fmt.Errorf("function %q expects two arguments separated by ','", tok.strVal)
+		}
+		p.next()
+		arg2, err := p.parseOr(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != exprTokRParen {
+			return nil, fmt.Errorf("missing closing ')' for function %q", tok.strVal)
+		}
+		p.next()
+		return &staticExprNode{kind: nodeFuncCall, name: tok.strVal, left: arg1, right: arg2}, nil
 	default:
 		return nil, errors.New("unexpected token in expression")
 	}
@@ -1781,33 +1997,181 @@ func validateStaticExprInputs(n *staticExprNode, inputs map[string]any) error {
 	return validateStaticExprInputs(n.right, inputs)
 }
 
-func evalStaticExprNode(n *staticExprNode, inputs map[string]any) any {
+func exprContainsInputs(n *staticExprNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == nodeInput {
+		return true
+	}
+	return exprContainsInputs(n.left) || exprContainsInputs(n.right)
+}
+
+func exprContainsGitHubRef(n *staticExprNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == nodeGitHubRef {
+		return true
+	}
+	return exprContainsGitHubRef(n.left) || exprContainsGitHubRef(n.right)
+}
+
+func inlineExprInputs(n *staticExprNode, inputs map[string]any) *staticExprNode {
+	if n == nil {
+		return nil
+	}
+	if n.kind == nodeInput {
+		val, _ := lookupResolvedInput(inputs, n.name)
+		return &staticExprNode{kind: nodeLiteral, val: normalizeGHAValue(val)}
+	}
+	return &staticExprNode{
+		kind:  n.kind,
+		val:   n.val,
+		name:  n.name,
+		left:  inlineExprInputs(n.left, inputs),
+		right: inlineExprInputs(n.right, inputs),
+	}
+}
+
+func exprPrecedence(kind staticExprKind) int {
+	switch kind {
+	case nodeOr:
+		return 1
+	case nodeAnd:
+		return 2
+	case nodeEq, nodeNeq:
+		return 3
+	case nodeNot:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func canonicalFormatExpr(n *staticExprNode) string {
+	if n == nil {
+		return "null"
+	}
+	wrap := func(child *staticExprNode, parentPrec int, isRight bool) string {
+		s := canonicalFormatExpr(child)
+		cp := exprPrecedence(child.kind)
+		if cp < parentPrec || (isRight && cp == parentPrec && (child.kind == nodeEq || child.kind == nodeNeq)) {
+			return "(" + s + ")"
+		}
+		return s
+	}
+	switch n.kind {
+	case nodeLiteral:
+		switch x := normalizeGHAValue(n.val).(type) {
+		case nil:
+			return "null"
+		case bool:
+			if x {
+				return "true"
+			}
+			return "false"
+		case float64:
+			return strconv.FormatFloat(x, 'g', -1, 64)
+		case string:
+			return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+		default:
+			return "null"
+		}
+	case nodeGitHubRef:
+		return n.name
+	case nodeFuncCall:
+		return n.name + "(" + canonicalFormatExpr(n.left) + ", " + canonicalFormatExpr(n.right) + ")"
+	case nodeNot:
+		if exprPrecedence(n.left.kind) < exprPrecedence(nodeNot) {
+			return "!(" + canonicalFormatExpr(n.left) + ")"
+		}
+		return "!" + canonicalFormatExpr(n.left)
+	case nodeEq:
+		return wrap(n.left, 3, false) + " == " + wrap(n.right, 3, true)
+	case nodeNeq:
+		return wrap(n.left, 3, false) + " != " + wrap(n.right, 3, true)
+	case nodeAnd:
+		return wrap(n.left, 2, false) + " && " + wrap(n.right, 2, true)
+	case nodeOr:
+		return wrap(n.left, 1, false) + " || " + wrap(n.right, 1, true)
+	default:
+		return "null"
+	}
+}
+
+func evalExprNode(n *staticExprNode, inputs map[string]any, pr *PRRefContext) any {
 	switch n.kind {
 	case nodeLiteral:
 		return n.val
 	case nodeInput:
 		val, _ := lookupResolvedInput(inputs, n.name)
 		return normalizeGHAValue(val)
+	case nodeGitHubRef:
+		if pr == nil {
+			return ""
+		}
+		switch n.name {
+		case "github.head_ref":
+			return pr.HeadRef
+		case "github.base_ref":
+			return pr.BaseRef
+		case "github.ref_name":
+			return pr.RefName
+		default:
+			return ""
+		}
+	case nodeFuncCall:
+		a := strings.ToLower(ghaToString(evalExprNode(n.left, inputs, pr)))
+		b := strings.ToLower(ghaToString(evalExprNode(n.right, inputs, pr)))
+		switch n.name {
+		case "startsWith":
+			return strings.HasPrefix(a, b)
+		case "endsWith":
+			return strings.HasSuffix(a, b)
+		case "contains":
+			return strings.Contains(a, b)
+		default:
+			return false
+		}
 	case nodeNot:
-		return !ghaTruthy(evalStaticExprNode(n.left, inputs))
+		return !ghaTruthy(evalExprNode(n.left, inputs, pr))
 	case nodeEq:
-		return ghaEqual(evalStaticExprNode(n.left, inputs), evalStaticExprNode(n.right, inputs))
+		return ghaEqual(evalExprNode(n.left, inputs, pr), evalExprNode(n.right, inputs, pr))
 	case nodeNeq:
-		return !ghaEqual(evalStaticExprNode(n.left, inputs), evalStaticExprNode(n.right, inputs))
+		return !ghaEqual(evalExprNode(n.left, inputs, pr), evalExprNode(n.right, inputs, pr))
 	case nodeAnd:
-		lv := evalStaticExprNode(n.left, inputs)
+		lv := evalExprNode(n.left, inputs, pr)
 		if !ghaTruthy(lv) {
 			return lv
 		}
-		return evalStaticExprNode(n.right, inputs)
+		return evalExprNode(n.right, inputs, pr)
 	case nodeOr:
-		lv := evalStaticExprNode(n.left, inputs)
+		lv := evalExprNode(n.left, inputs, pr)
 		if ghaTruthy(lv) {
 			return lv
 		}
-		return evalStaticExprNode(n.right, inputs)
+		return evalExprNode(n.right, inputs, pr)
 	default:
 		return nil
+	}
+}
+
+func ghaToString(v any) string {
+	switch x := normalizeGHAValue(v).(type) {
+	case nil:
+		return ""
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case string:
+		return x
+	default:
+		return ""
 	}
 }
 

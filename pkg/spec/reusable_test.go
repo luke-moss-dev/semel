@@ -1950,3 +1950,176 @@ func FuzzEvaluateStaticIf(f *testing.F) {
 		_, _ = evaluateStaticIf(expr, inputs)
 	})
 }
+
+func TestParseRepository_JobLevelPRRefConditionAndMatches(t *testing.T) {
+	callee := `on:
+  workflow_call:
+    inputs:
+      area:
+        type: string
+        required: true
+      skip-prefix:
+        type: string
+        default: "chore/"
+jobs:
+  ci:
+    if: ${{ !(startsWith(github.head_ref || github.ref_name, inputs.skip-prefix) && endsWith(github.head_ref || github.ref_name, '-weekly-lock')) }}
+    runs-on: ubuntu-latest
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "testing ${{ inputs.area }}"
+  weekly-lock:
+    if: ${{ startsWith(github.head_ref || github.ref_name, inputs.skip-prefix) && endsWith(github.head_ref || github.ref_name, '-weekly-lock') }}
+    runs-on: ubuntu-latest
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "weekly lock ${{ inputs.area }}"
+`
+	caller := `on: pull_request
+jobs:
+  area:
+    if: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'feat/') }}
+    uses: ./.github/workflows/_area.yml
+    with:
+      area: control-plane
+  standalone-pr-ref:
+    if: ${{ !contains(github.head_ref, 'wip') }}
+    container: ` + testPinnedImg + `
+    steps:
+      - run: echo standalone
+  step-level-ref-rejected:
+    container: ` + testPinnedImg + `
+    steps:
+      - if: ${{ startsWith(github.head_ref, 'feat/') }}
+        run: echo nope
+  disallowed-github-prop:
+    if: ${{ github.actor == 'bot' }}
+    container: ` + testPinnedImg + `
+    steps:
+      - run: echo nope
+  disallowed-event-name:
+    if: ${{ github.event_name == 'pull_request' }}
+    container: ` + testPinnedImg + `
+    steps:
+      - run: echo nope
+  non-inlined-inputs-ref:
+    if: ${{ startsWith(github.head_ref, inputs.prefix) }}
+    container: ` + testPinnedImg + `
+    steps:
+      - run: echo nope
+`
+
+	rep, err := ParseRepository(map[string][]byte{
+		".github/workflows/_area.yml":  []byte(callee),
+		".github/workflows/caller.yml": []byte(caller),
+	}, ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseRepository: %v", err)
+	}
+
+	byID := map[string]ParsedJob{}
+	for _, j := range rep.Jobs {
+		byID[j.JobID] = j
+	}
+
+	ciJob := byID["area/ci"]
+	if ciJob.SecretTier != SecretTier1A {
+		t.Fatalf("expected area/ci Tier-1A, got %s (%v)", ciJob.SecretTier, ciJob.Reasons)
+	}
+	if ciJob.JobCondition == "" {
+		t.Fatalf("expected non-empty canonical JobCondition on area/ci")
+	}
+	if !strings.Contains(string(ciJob.CanonicalJSON), `"job_condition":`) {
+		t.Fatalf("expected job_condition bound into canonical JSON:\n%s", string(ciJob.CanonicalJSON))
+	}
+
+	// Normal PR targeting main -> area/ci matches, area/weekly-lock does not.
+	okCI, err := MatchesJobCondition(ciJob.JobCondition, PRRefContext{HeadRef: "feat/add-auth", BaseRef: "main", RefName: "123/merge"})
+	if err != nil || !okCI {
+		t.Fatalf("expected area/ci true on normal PR, got (%v, %v) for cond %q", okCI, err, ciJob.JobCondition)
+	}
+	wlJob := byID["area/weekly-lock"]
+	if wlJob.SecretTier != SecretTier1A {
+		t.Fatalf("expected area/weekly-lock Tier-1A, got %s (%v)", wlJob.SecretTier, wlJob.Reasons)
+	}
+	okWL, err := MatchesJobCondition(wlJob.JobCondition, PRRefContext{HeadRef: "feat/add-auth", BaseRef: "main"})
+	if err != nil || okWL {
+		t.Fatalf("expected area/weekly-lock false on normal PR, got (%v, %v)", okWL, err)
+	}
+
+	// Weekly-lock bot PR targeting main (case-insensitive) -> area/ci false, area/weekly-lock true.
+	okCI, err = MatchesJobCondition(ciJob.JobCondition, PRRefContext{HeadRef: "CHORE/SDK-WEEKLY-LOCK", BaseRef: "main"})
+	if err != nil || okCI {
+		t.Fatalf("expected area/ci false on weekly-lock PR, got (%v, %v)", okCI, err)
+	}
+	okWL, err = MatchesJobCondition(wlJob.JobCondition, PRRefContext{HeadRef: "chore/sdk-weekly-lock", BaseRef: "main"})
+	if err != nil || !okWL {
+		t.Fatalf("expected area/weekly-lock true on weekly-lock PR, got (%v, %v)", okWL, err)
+	}
+
+	// Non-matching base_ref -> outer caller condition evaluates false.
+	okCI, err = MatchesJobCondition(ciJob.JobCondition, PRRefContext{HeadRef: "feat/add-auth", BaseRef: "release/v1"})
+	if err != nil || okCI {
+		t.Fatalf("expected area/ci false for non-matching base_ref, got (%v, %v)", okCI, err)
+	}
+
+	// Standalone job with contains(github.head_ref, 'wip').
+	saJob := byID["standalone-pr-ref"]
+	if saJob.SecretTier != SecretTier1A {
+		t.Fatalf("expected standalone-pr-ref Tier-1A, got %s (%v)", saJob.SecretTier, saJob.Reasons)
+	}
+	if ok, err := MatchesJobCondition(saJob.JobCondition, PRRefContext{HeadRef: "feat/clean"}); err != nil || !ok {
+		t.Fatalf("expected standalone-pr-ref true, got (%v, %v)", ok, err)
+	}
+	if ok, err := MatchesJobCondition(saJob.JobCondition, PRRefContext{HeadRef: "feat/WIP-draft"}); err != nil || ok {
+		t.Fatalf("expected standalone-pr-ref false on WIP branch, got (%v, %v)", ok, err)
+	}
+
+	// Mutating job_condition alters ci_spec_hash.
+	callerMod := strings.Replace(caller, "'wip'", "'draft'", 1)
+	repMod, err := ParseRepository(map[string][]byte{
+		".github/workflows/_area.yml":  []byte(callee),
+		".github/workflows/caller.yml": []byte(callerMod),
+	}, ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseRepository(mod): %v", err)
+	}
+	for _, j := range repMod.Jobs {
+		if j.JobID == "standalone-pr-ref" && j.CISpecHash == saJob.CISpecHash {
+			t.Fatalf("mutating job_condition must alter ci_spec_hash")
+		}
+	}
+
+	// Fail-closed guards: step-level github.head_ref, disallowed github.* properties, and non-inlined inputs.*.
+	assertHasReason(t, byID["step-level-ref-rejected"], ReasonDynamicExpressionUnsupported)
+	assertHasReason(t, byID["disallowed-github-prop"], ReasonDynamicExpressionUnsupported)
+	assertHasReason(t, byID["disallowed-event-name"], ReasonDynamicExpressionUnsupported)
+	assertHasReason(t, byID["non-inlined-inputs-ref"], ReasonDynamicExpressionUnsupported)
+
+	// MatchesJobCondition edge cases: empty matches unconditionally; invalid or inputs.* errors.
+	if ok, err := MatchesJobCondition("", PRRefContext{}); err != nil || !ok {
+		t.Fatalf("empty condition should match unconditionally, got (%v, %v)", ok, err)
+	}
+	if _, err := MatchesJobCondition("inputs.area == 'x'", PRRefContext{}); err == nil {
+		t.Fatalf("expected error for unresolved inputs.* in MatchesJobCondition")
+	}
+	if _, err := MatchesJobCondition("github.actor == 'alice'", PRRefContext{}); err == nil {
+		t.Fatalf("expected error for disallowed github.actor in MatchesJobCondition")
+	}
+}
+
+func FuzzMatchesJobCondition(f *testing.F) {
+	f.Add("!(startsWith(github.head_ref || github.ref_name, 'chore/') && endsWith(github.head_ref || github.ref_name, '-weekly-lock'))", "feat/x", "main", "123/merge")
+	f.Add("contains(github.head_ref, 'wip') || github.base_ref == 'main'", "chore/wip", "main", "")
+	f.Add("github.event_name == 'pull_request'", "a", "b", "c")
+
+	f.Fuzz(func(t *testing.T, cond, headRef, baseRef, refName string) {
+		_, _ = MatchesJobCondition(cond, PRRefContext{
+			HeadRef: headRef,
+			BaseRef: baseRef,
+			RefName: refName,
+		})
+	})
+}

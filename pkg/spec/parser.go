@@ -468,10 +468,24 @@ func evaluateJobUnit(
 		}
 	}
 
-	// Non-inlined job-level `if:` condition must be absent or static literal true.
-	// Inlined callee job-level `if:` conditions were already folded in Pass 2.
+	// Non-inlined job-level `if:` condition must be absent, static literal true,
+	// or a safe PR branch-ref condition (github.head_ref / base_ref / ref_name).
+	// Inlined callee job-level `if:` conditions were already evaluated in Pass 2.
 	if ifRaw, exists := jobMap["if"]; exists && ifRaw != nil {
-		validateConditionValue(ifRaw, baseReasons)
+		ifKind, condExpr, err := evaluateJobIf(ifRaw, false, nil)
+		if err != nil {
+			if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
+				baseReasons.add(ReasonUnconfiguredSecret)
+			}
+			baseReasons.add(ReasonDynamicExpressionUnsupported)
+		} else {
+			switch ifKind {
+			case jobIfStaticFalse:
+				baseReasons.add(ReasonDynamicExpressionUnsupported)
+			case jobIfDeferredPR:
+				unit.JobCondition = combineJobConditions(unit.JobCondition, condExpr)
+			}
+		}
 	}
 
 	// Job-level `continue-on-error:` must be absent or literal false.
@@ -685,6 +699,7 @@ func evaluateJobInstance(
 		WorkflowPath: unit.WorkflowPath,
 		JobID:        unit.JobID,
 		Triggers:     unit.Triggers,
+		JobCondition: unit.JobCondition,
 		ImageDigest:  imageDigest,
 	}
 	if hasMatrix {
@@ -709,6 +724,7 @@ func evaluateJobInstance(
 	canonicalObj := buildCanonicalObjectV1(
 		unit.WorkflowPath,
 		unit.JobID,
+		unit.JobCondition,
 		hasMatrix,
 		leg.Values,
 		imageDigest,
@@ -1549,6 +1565,7 @@ func buildCheckRunName(wfPath, jobID string, collides, stemCollides, hasMatrix b
 func buildCanonicalObjectV1(
 	wfPath string,
 	jobID string,
+	jobCondition string,
 	hasMatrix bool,
 	matrixLeg map[string]any,
 	imageDigest string,
@@ -1614,6 +1631,9 @@ func buildCanonicalObjectV1(
 	}
 	if len(ignoredSteps) > 0 {
 		obj["ignored_steps"] = ignoredSteps
+	}
+	if jobCondition != "" {
+		obj["job_condition"] = jobCondition
 	}
 	return obj
 }

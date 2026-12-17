@@ -516,4 +516,19 @@ func TestRenderSpecHash(t *testing.T) {
 	if strings.Contains(ttyBuf.String(), "\x1b[2J") {
 		t.Fatalf("untrusted clear-screen sequence leaked into TTY output")
 	}
+
+	// 4. PR vs non-PR breakdown and sanitized JobCondition line.
+	info.Report.Jobs[0].JobCondition = "!(startsWith(github.head_ref, 'chore/'))\x1b[31m"
+	var splitBuf bytes.Buffer
+	uiSplit := New(Options{Stdout: &splitBuf, NoColor: true, ForceTTYStdout: boolPtr(true)})
+	if err := uiSplit.RenderSpecHash(info); err != nil {
+		t.Fatalf("RenderSpecHash split: %v", err)
+	}
+	splitOut := splitBuf.String()
+	if !strings.Contains(splitOut, "1 PR · 1 non-PR") || !strings.Contains(splitOut, "1/1 PR jobs eligible") {
+		t.Fatalf("expected PR vs non-PR coverage breakdown, got:\n%s", splitOut)
+	}
+	if !strings.Contains(splitOut, "if     !(startsWith(github.head_ref, 'chore/'))") || strings.Contains(splitOut, "\x1b") {
+		t.Fatalf("expected sanitized job_condition line, got:\n%s", splitOut)
+	}
 }

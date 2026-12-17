@@ -2171,7 +2171,7 @@ func TestCLIProofPersistenceOfflineVerifySuppressionAndGitConfigImmunity(t *test
 
 func TestCmdSemelZeroNetHTTPImports(t *testing.T) {
 	fset := token.NewFileSet()
-	for _, dir := range []string{".", "../../internal/clierr", "../../internal/cliui", "../../internal/runlog", "../../pkg/attest", "../../pkg/notaryipc", "../../pkg/sandbox"} {
+	for _, dir := range []string{".", "../../internal/clierr", "../../internal/cliui", "../../internal/runlog", "../../pkg/attest", "../../pkg/notaryipc", "../../pkg/sandbox", "../../pkg/spec"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatalf("ReadDir(%s): %v", dir, err)

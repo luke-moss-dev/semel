@@ -12,7 +12,7 @@ coverage.txt
 coverage.html
 
 # Semel local workstation proof output and ephemeral state
-.semel/
+.semel/proofs/
 
 # Swift build artifacts and macOS app bundles
 .build/

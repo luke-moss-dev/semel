@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
+	"github.com/luke-moss-dev/semel/pkg/spec"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -606,6 +607,194 @@ func (u *UI) RenderIdentityExport(info IdentityExportInfo, format string) error 
 	}
 	fmt.Fprintln(u.Stdout)
 	return nil
+}
+
+// SpecHashInfo carries canonical workflow spec hashing results and base-branch
+// trust-file readiness diagnostics for `semel spec hash`.
+type SpecHashInfo struct {
+	RepoRoot   string                   `json:"repo_root"`
+	Ref        string                   `json:"ref,omitempty"`
+	Source     string                   `json:"source"`
+	Report     *spec.ParseReport        `json:"report"`
+	TrustRoots spec.TrustRootsReadiness `json:"trust_roots"`
+}
+
+// RenderSpecHash renders canonical workflow hashes, coverage summary, and
+// trust-file readiness diagnostics in single-line JSON or styled text format.
+func (u *UI) RenderSpecHash(info SpecHashInfo) error {
+	if u.JSONMode {
+		return writeJSONLine(u.Stdout, info)
+	}
+
+	c := u.ColorStdout
+	label := func(name string) string {
+		return style(c, ansiSlate, fmt.Sprintf("%-16s", name))
+	}
+
+	fmt.Fprintln(u.Stdout)
+	fmt.Fprintf(u.Stdout, "%s %s\n",
+		style(c, ansiBold+ansiCyan, "SEMEL"),
+		style(c, ansiSlate, "canonical workflow spec & readiness"),
+	)
+	fmt.Fprintln(u.Stdout, style(c, ansiBorder, "──────────────────────────────────────────────────────────────"))
+
+	fmt.Fprintf(u.Stdout, "  %s %s\n", label("Repository"), style(c, ansiWhite, sanitizeTerminalText(info.RepoRoot)))
+	if info.Ref != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s %s\n",
+			label("Source"),
+			style(c, ansiCyan, sanitizeTerminalText(info.Ref)),
+			style(c, ansiDim+ansiSlate, "(git ref)"),
+		)
+	} else {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Source"), style(c, ansiWhite, "working tree"))
+	}
+
+	if info.Report != nil {
+		fmt.Fprintf(u.Stdout, "  %s mode=%s · fallback=%s · registry=%s\n",
+			label("Policy"),
+			style(c, ansiWhite, sanitizeTerminalText(string(info.Report.PolicyMode))),
+			style(c, ansiWhite, sanitizeTerminalText(string(info.Report.FallbackMode))),
+			style(c, ansiCyan, sanitizeTerminalText(info.Report.Registry)),
+		)
+		if info.Report.DispatchWorkflow != "" {
+			fmt.Fprintf(u.Stdout, "  %s %s\n", label("Dispatch file"), style(c, ansiWhite, sanitizeTerminalText(info.Report.DispatchWorkflow)))
+		}
+	}
+
+	trustBadgeSeq := ansiAmber + ansiBold
+	switch info.TrustRoots.Status {
+	case spec.TrustRootsStatusReady:
+		trustBadgeSeq = ansiMint + ansiBold
+	case spec.TrustRootsStatusInvalid:
+		trustBadgeSeq = ansiRed + ansiBold
+	}
+	trustPath := sanitizeTerminalText(info.TrustRoots.Path)
+	trustDetail := trustPath
+	if info.TrustRoots.Organization != "" {
+		trustDetail = fmt.Sprintf("%s (org=%s, active=%d, revoked=%d)",
+			trustPath,
+			sanitizeTerminalText(info.TrustRoots.Organization),
+			info.TrustRoots.ActiveDevices,
+			info.TrustRoots.RevokedDevices,
+		)
+	} else if info.TrustRoots.Status == spec.TrustRootsStatusMissing {
+		trustDetail = fmt.Sprintf("%s (not found; add enrolled hardware devices on base branch)", trustPath)
+	}
+	fmt.Fprintf(u.Stdout, "  %s %s  %s\n",
+		label("Trust roots"),
+		style(c, trustBadgeSeq, strings.ToUpper(sanitizeTerminalText(string(info.TrustRoots.Status)))),
+		style(c, ansiSlate, trustDetail),
+	)
+	if info.TrustRoots.Error != "" {
+		fmt.Fprintf(u.Stdout, "  %s %s\n", label("Trust error"), style(c, ansiRed, sanitizeTerminalText(info.TrustRoots.Error)))
+	}
+
+	if info.Report != nil {
+		s := info.Report.Summary
+		fmt.Fprintf(u.Stdout, "  %s %d total · %s · %s · %s\n",
+			label("Coverage"),
+			s.TotalJobs,
+			style(c, ansiMint, fmt.Sprintf("%d Tier-1A", s.EligibleTier1A)),
+			style(c, ansiCyan, fmt.Sprintf("%d Tier-1B", s.EligibleTier1B)),
+			style(c, ansiAmber, fmt.Sprintf("%d Hosted-Only", s.HostedOnly)),
+		)
+
+		if len(info.Report.Jobs) == 0 {
+			fmt.Fprintln(u.Stdout)
+			fmt.Fprintf(u.Stdout, "  %s\n", style(c, ansiSlate, "No workflow jobs found under .github/workflows/*.y(a)ml."))
+		} else {
+			fmt.Fprintln(u.Stdout)
+			fmt.Fprintf(u.Stdout, "%s\n", style(c, ansiBold+ansiViolet, "JOBS"))
+			for _, job := range info.Report.Jobs {
+				tierSeq := ansiAmber + ansiBold
+				switch job.SecretTier {
+				case spec.SecretTier1A:
+					tierSeq = ansiMint + ansiBold
+				case spec.SecretTier1B:
+					tierSeq = ansiCyan + ansiBold
+				}
+				jobTitle := fmt.Sprintf("%s :: %s", sanitizeTerminalText(job.WorkflowPath), sanitizeTerminalText(job.JobID))
+				if job.MatrixLabel != "" {
+					jobTitle += fmt.Sprintf(" (%s)", sanitizeTerminalText(job.MatrixLabel))
+				}
+				fmt.Fprintf(u.Stdout, "  %s  %s\n",
+					style(c, tierSeq, fmt.Sprintf("%-11s", sanitizeTerminalText(string(job.SecretTier)))),
+					style(c, ansiWhite+ansiBold, jobTitle),
+				)
+				if job.CheckRunName != "" {
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "check "),
+						style(c, ansiCyan, sanitizeTerminalText(job.CheckRunName)),
+					)
+				}
+				if job.CISpecHash != "" {
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "hash  "),
+						style(c, ansiWhite, sanitizeTerminalText(job.CISpecHash)),
+					)
+				}
+				if job.ImageDigest != "" {
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "image "),
+						style(c, ansiDim+ansiSlate, shortenDigest(sanitizeTerminalText(job.ImageDigest))),
+					)
+				}
+				if trig := formatTriggersSummary(job.Triggers); trig != "" {
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "on    "),
+						style(c, ansiDim+ansiSlate, trig),
+					)
+				}
+				if len(job.Reasons) > 0 {
+					sanitizedReasons := make([]string, len(job.Reasons))
+					for i, r := range job.Reasons {
+						sanitizedReasons[i] = sanitizeTerminalText(r)
+					}
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "reason"),
+						style(c, ansiAmber, strings.Join(sanitizedReasons, ", ")),
+					)
+				}
+			}
+		}
+	}
+
+	fmt.Fprintln(u.Stdout)
+	return nil
+}
+
+// sanitizeTerminalText removes ASCII and Unicode C1 control characters from
+// untrusted repository strings before rendering to terminal stdout, preventing
+// ANSI escape or terminal-control injection.
+func sanitizeTerminalText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func formatTriggersSummary(t spec.WorkflowTriggers) string {
+	var parts []string
+	if t.PullRequest != nil && t.PullRequest.Enabled {
+		parts = append(parts, "pull_request")
+	}
+	if t.WorkflowDispatch != nil && t.WorkflowDispatch.Enabled {
+		if t.WorkflowDispatch.HasSemelInputs {
+			parts = append(parts, "workflow_dispatch(semel)")
+		} else {
+			parts = append(parts, "workflow_dispatch")
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ConfigureHelp installs the custom grouped dark/neon help renderer on cmd and its children.

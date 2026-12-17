@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://semel.dev/schemas/contract-trust-roots/v1.schema.json",
+  "title": "Semel Base-Branch Bootstrap TOFU Trust File (.semel/trust-roots.yml)",
+  "description": "Strict schema for the CODEOWNERS-protected repository base-branch hardware device trust file.",
+  "type": "object",
+  "required": ["schema_version", "organization", "devices"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Strict schema version. Unknown fields or unsupported versions fail closed."
+    },
+    "organization": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 39,
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$",
+      "description": "GitHub organization login (case-insensitively matched against the target repository owner)."
+    },
+    "devices": {
+      "type": "array",
+      "maxItems": 5000,
+      "description": "Enrolled and revoked hardware device identity entries for this organization/repository.",
+      "items": {
+        "$ref": "#/$defs/TrustedDeviceEntryV1"
+      }
+    }
+  },
+  "$defs": {
+    "TrustedDeviceEntryV1": {
+      "title": "Trusted Hardware Device Identity Entry (v1)",
+      "type": "object",
+      "required": [
+        "device_id",
+        "root_key_fingerprint",
+        "public_key_pem",
+        "hardware_backend",
+        "github_user_id",
+        "github_login",
+        "status",
+        "enrolled_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "pattern": "^dev_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "description": "Hardware device identifier matching Proof Bundle predicate.identity.device_id."
+        },
+        "root_key_fingerprint": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 fingerprint (sha256: + lowercase hex of canonical SPKI DER) of public_key_pem."
+        },
+        "public_key_pem": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 1024,
+          "pattern": "^-----BEGIN PUBLIC KEY-----[\\s\\S]+-----END PUBLIC KEY-----\\s*$",
+          "description": "PEM-encoded SPKI NIST P-256 ECDSA public key exported by semel identity export."
+        },
+        "hardware_backend": {
+          "type": "string",
+          "enum": ["apple_secure_enclave", "linux_tpm2"],
+          "description": "Expected hardware backend matching the Proof Bundle hardware attestation format."
+        },
+        "github_user_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Immutable GitHub numeric user ID verified at enrollment."
+        },
+        "github_login": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 39,
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$",
+          "description": "GitHub username login associated with github_user_id."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"],
+          "description": "Device lifecycle state."
+        },
+        "enrolled_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp when this device was enrolled."
+        },
+        "revoked_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Required when status is revoked. RFC 3339 UTC timestamp of revocation."
+        },
+        "revocation_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Optional human-readable audit reason recorded on revocation."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "const": "revoked" } }
+          },
+          "then": {
+            "required": ["revoked_at"]
+          }
+        }
+      ]
+    }
+  }
+}

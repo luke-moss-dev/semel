@@ -50,6 +50,12 @@ const (
 
 	CodeProofInvalid     = "SEMEL_PROOF_INVALID"
 	CodeProofWriteFailed = "SEMEL_PROOF_WRITE_FAILED"
+
+	CodeSpecRepoUnreadable = "SEMEL_SPEC_REPO_UNREADABLE"
+	CodeSpecRefNotFound    = "SEMEL_SPEC_REF_NOT_FOUND"
+	CodeSpecYAMLSyntax     = "SEMEL_SPEC_YAML_SYNTAX"
+	CodeSpecPolicySchema   = "SEMEL_SPEC_POLICY_SCHEMA"
+	CodeSpecInputLimit     = "SEMEL_SPEC_INPUT_LIMIT"
 )
 
 // Error represents a structured Semel policy, sandbox, runtime, or notary failure.

@@ -691,13 +691,50 @@ func (u *UI) RenderSpecHash(info SpecHashInfo) error {
 
 	if info.Report != nil {
 		s := info.Report.Summary
-		fmt.Fprintf(u.Stdout, "  %s %d total · %s · %s · %s\n",
-			label("Coverage"),
-			s.TotalJobs,
-			style(c, ansiMint, fmt.Sprintf("%d Tier-1A", s.EligibleTier1A)),
-			style(c, ansiCyan, fmt.Sprintf("%d Tier-1B", s.EligibleTier1B)),
-			style(c, ansiAmber, fmt.Sprintf("%d Hosted-Only", s.HostedOnly)),
-		)
+		prTotal, prTier1A, prTier1B, prHosted := 0, 0, 0, 0
+		for _, job := range info.Report.Jobs {
+			if job.Triggers.PullRequest != nil && job.Triggers.PullRequest.Enabled {
+				prTotal++
+				switch job.SecretTier {
+				case spec.SecretTier1A:
+					prTier1A++
+				case spec.SecretTier1B:
+					prTier1B++
+				default:
+					prHosted++
+				}
+			}
+		}
+		nonPRTotal := s.TotalJobs - prTotal
+		if nonPRTotal > 0 {
+			fmt.Fprintf(u.Stdout, "  %s %d total (%d PR · %d non-PR) · %s · %s · %s\n",
+				label("Coverage"),
+				s.TotalJobs,
+				prTotal,
+				nonPRTotal,
+				style(c, ansiMint, fmt.Sprintf("%d Tier-1A", s.EligibleTier1A)),
+				style(c, ansiCyan, fmt.Sprintf("%d Tier-1B", s.EligibleTier1B)),
+				style(c, ansiAmber, fmt.Sprintf("%d Hosted-Only", s.HostedOnly)),
+			)
+			if prTotal > 0 {
+				fmt.Fprintf(u.Stdout, "  %s %d/%d PR jobs eligible (%s · %s · %s)\n",
+					label("PR coverage"),
+					prTier1A+prTier1B,
+					prTotal,
+					style(c, ansiMint, fmt.Sprintf("%d Tier-1A", prTier1A)),
+					style(c, ansiCyan, fmt.Sprintf("%d Tier-1B", prTier1B)),
+					style(c, ansiAmber, fmt.Sprintf("%d Hosted-Only", prHosted)),
+				)
+			}
+		} else {
+			fmt.Fprintf(u.Stdout, "  %s %d total · %s · %s · %s\n",
+				label("Coverage"),
+				s.TotalJobs,
+				style(c, ansiMint, fmt.Sprintf("%d Tier-1A", s.EligibleTier1A)),
+				style(c, ansiCyan, fmt.Sprintf("%d Tier-1B", s.EligibleTier1B)),
+				style(c, ansiAmber, fmt.Sprintf("%d Hosted-Only", s.HostedOnly)),
+			)
+		}
 
 		if len(info.Report.Jobs) == 0 {
 			fmt.Fprintln(u.Stdout)
@@ -743,6 +780,12 @@ func (u *UI) RenderSpecHash(info SpecHashInfo) error {
 					fmt.Fprintf(u.Stdout, "               %s %s\n",
 						style(c, ansiSlate, "on    "),
 						style(c, ansiDim+ansiSlate, trig),
+					)
+				}
+				if job.JobCondition != "" {
+					fmt.Fprintf(u.Stdout, "               %s %s\n",
+						style(c, ansiSlate, "if    "),
+						style(c, ansiDim+ansiSlate, sanitizeTerminalText(job.JobCondition)),
 					)
 				}
 				if len(job.Reasons) > 0 {

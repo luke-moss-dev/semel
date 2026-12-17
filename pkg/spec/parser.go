@@ -17,15 +17,21 @@ var (
 )
 
 type parsedWorkflowDoc struct {
-	Path            string
-	Triggers        WorkflowTriggers
-	Env             map[string]string
-	DefaultShell    string
-	DefaultWorkdir  string
-	Jobs            map[string]map[string]any
-	JobOrder        []string
-	FatalErr        error
-	SyntaxFailEntry bool
+	Path             string
+	Triggers         WorkflowTriggers
+	WorkflowCall     *workflowCallTrigger
+	HasOtherTriggers bool
+	Env              map[string]string
+	DefaultShell     string
+	DefaultWorkdir   string
+	Jobs             map[string]map[string]any
+	JobOrder         []string
+	FatalErr         error
+	SyntaxFailEntry  bool
+}
+
+func (d *parsedWorkflowDoc) isCalleeOnly() bool {
+	return d != nil && d.WorkflowCall != nil && d.WorkflowCall.Enabled && !d.HasOtherTriggers
 }
 
 type runDefaults struct {
@@ -104,11 +110,9 @@ func ParseRepository(workflows map[string][]byte, opts ParseOptions) (*ParseRepo
 		firstErr = policyErr
 	}
 
-	// Parse every workflow file AST.
+	// Pass 1: parse every workflow file AST.
 	docs := make([]*parsedWorkflowDoc, 0, len(wfPaths))
 	docsByPath := make(map[string]*parsedWorkflowDoc, len(wfPaths))
-	wfCountByJobID := make(map[string]int)
-	stemCountByJobID := make(map[string]map[string]int)
 
 	for _, wfPath := range wfPaths {
 		var doc *parsedWorkflowDoc
@@ -128,16 +132,67 @@ func ParseRepository(workflows map[string][]byte, opts ParseOptions) (*ParseRepo
 		if doc.FatalErr != nil && firstErr == nil {
 			firstErr = doc.FatalErr
 		}
-		if !doc.SyntaxFailEntry {
-			stem := workflowStem(wfPath)
-			for _, jobID := range doc.JobOrder {
-				wfCountByJobID[jobID]++
-				if stemCountByJobID[jobID] == nil {
-					stemCountByJobID[jobID] = map[string]int{}
-				}
-				stemCountByJobID[jobID][stem]++
-			}
+	}
+
+	// Pass 2: suppress workflow_call-only templates and expand local reusable
+	// workflow callers into concrete job units so collision counts, Check Run
+	// disambiguation, and selector ambiguity checks reflect final emitted jobs.
+	units := expandWorkflowDocs(docs, docsByPath)
+
+	// Detect duplicate (WorkflowPath, JobID, CallerMatrixLabel) across distinct
+	// concrete units (e.g. a literal "a/b" job colliding with an inlined "a/b"
+	// job) and fail all colliding units closed rather than emitting duplicate Check Runs.
+	type unitIdentityKey struct {
+		wfPath            string
+		jobID             string
+		callerMatrixLabel string
+	}
+	unitCounts := make(map[unitIdentityKey]int, len(units))
+	for _, u := range units {
+		if u.SyntaxFailEntry {
+			continue
 		}
+		uk := unitIdentityKey{wfPath: u.WorkflowPath, jobID: u.JobID}
+		if u.HasCallerMatrix {
+			uk.callerMatrixLabel = u.CallerMatrixLeg.Label
+		}
+		unitCounts[uk]++
+	}
+	for i := range units {
+		if units[i].SyntaxFailEntry {
+			continue
+		}
+		uk := unitIdentityKey{wfPath: units[i].WorkflowPath, jobID: units[i].JobID}
+		if units[i].HasCallerMatrix {
+			uk.callerMatrixLabel = units[i].CallerMatrixLeg.Label
+		}
+		if unitCounts[uk] > 1 {
+			units[i].PreFailReasons = append(units[i].PreFailReasons, ReasonReusableWorkflowUnsupported)
+		}
+	}
+
+	wfCountByJobID := make(map[string]int)
+	stemCountByJobID := make(map[string]map[string]int)
+	type wfJobKey struct {
+		wfPath string
+		jobID  string
+	}
+	seenWFJob := make(map[wfJobKey]struct{}, len(units))
+	for _, u := range units {
+		if u.SyntaxFailEntry {
+			continue
+		}
+		key := wfJobKey{wfPath: u.WorkflowPath, jobID: u.JobID}
+		if _, dup := seenWFJob[key]; dup {
+			continue
+		}
+		seenWFJob[key] = struct{}{}
+		stem := workflowStem(u.WorkflowPath)
+		wfCountByJobID[u.JobID]++
+		if stemCountByJobID[u.JobID] == nil {
+			stemCountByJobID[u.JobID] = map[string]int{}
+		}
+		stemCountByJobID[u.JobID][stem]++
 	}
 
 	// Reject ambiguous bare <job_id> policy selectors that match colliding workflows.
@@ -148,27 +203,30 @@ func ParseRepository(workflows map[string][]byte, opts ParseOptions) (*ParseRepo
 		}
 	}
 
-	// If policy parsing or selector validation failed, fail closed on every job.
+	// If policy parsing or selector validation failed, fail closed on every emitted job.
 	if policyErr != nil {
-		for _, doc := range docs {
-			if doc.SyntaxFailEntry {
+		for _, u := range units {
+			if u.SyntaxFailEntry {
 				report.Jobs = append(report.Jobs, ParsedJob{
-					WorkflowPath: doc.Path,
+					WorkflowPath: u.WorkflowPath,
 					JobID:        "*",
 					SecretTier:   SecretTierHostedOnly,
 					Reasons:      []string{ReasonYAMLSyntaxError, ReasonPolicySchemaError},
 				})
 				continue
 			}
-			for _, jobID := range doc.JobOrder {
-				report.Jobs = append(report.Jobs, ParsedJob{
-					WorkflowPath: doc.Path,
-					JobID:        jobID,
-					Triggers:     doc.Triggers,
-					SecretTier:   SecretTierHostedOnly,
-					Reasons:      []string{ReasonPolicySchemaError},
-				})
+			pj := ParsedJob{
+				WorkflowPath: u.WorkflowPath,
+				JobID:        u.JobID,
+				Triggers:     u.Triggers,
+				SecretTier:   SecretTierHostedOnly,
+				Reasons:      []string{ReasonPolicySchemaError},
 			}
+			if u.HasCallerMatrix {
+				pj.MatrixLeg = u.CallerMatrixLeg.Values
+				pj.MatrixLabel = u.CallerMatrixLeg.Label
+			}
+			report.Jobs = append(report.Jobs, pj)
 		}
 		if len(report.Jobs) == 0 {
 			report.Jobs = append(report.Jobs, ParsedJob{
@@ -194,16 +252,37 @@ func ParseRepository(workflows map[string][]byte, opts ParseOptions) (*ParseRepo
 		}
 	}
 
-	// Classify and hash every job across all parsed workflows.
-	for _, doc := range docs {
-		if doc.SyntaxFailEntry {
+	// Pass 3: classify and hash every concrete emitted job unit, enforcing the
+	// global repository emitted-job ceiling across callee matrix expansions.
+	for _, u := range units {
+		if u.SyntaxFailEntry {
 			report.Jobs = append(report.Jobs, ParsedJob{
-				WorkflowPath: doc.Path,
+				WorkflowPath: u.WorkflowPath,
 				JobID:        "*",
 				SecretTier:   SecretTierHostedOnly,
 				Reasons:      []string{ReasonYAMLSyntaxError},
 			})
 			continue
+		}
+
+		if len(report.Jobs) >= maxExpandedJobsPerRepo {
+			overflowReason := ReasonMatrixLimitExceeded
+			if u.IsInlined || u.HasCallerMatrix || slices.Contains(u.PreFailReasons, ReasonReusableWorkflowUnsupported) {
+				overflowReason = ReasonReusableWorkflowUnsupported
+			}
+			pj := ParsedJob{
+				WorkflowPath: u.WorkflowPath,
+				JobID:        u.JobID,
+				Triggers:     u.Triggers,
+				SecretTier:   SecretTierHostedOnly,
+				Reasons:      []string{overflowReason},
+			}
+			if u.HasCallerMatrix {
+				pj.MatrixLeg = u.CallerMatrixLeg.Values
+				pj.MatrixLabel = u.CallerMatrixLeg.Label
+			}
+			report.Jobs = append(report.Jobs, pj)
+			break
 		}
 
 		// When policy.dispatch_workflow is explicitly configured, dispatch
@@ -213,22 +292,38 @@ func ParseRepository(workflows map[string][]byte, opts ParseOptions) (*ParseRepo
 		if policy.DispatchWorkflow != "" {
 			wfDispatchReady = dispatchWorkflowReady
 		} else {
-			wfDispatchReady = doc.Triggers.WorkflowDispatch != nil &&
-				doc.Triggers.WorkflowDispatch.Enabled &&
-				doc.Triggers.WorkflowDispatch.HasSemelInputs
+			wfDispatchReady = u.Triggers.WorkflowDispatch != nil &&
+				u.Triggers.WorkflowDispatch.Enabled &&
+				u.Triggers.WorkflowDispatch.HasSemelInputs
 		}
 
-		stem := workflowStem(doc.Path)
-		for _, jobID := range doc.JobOrder {
-			jobMap := doc.Jobs[jobID]
-			collides := wfCountByJobID[jobID] > 1
-			stemCollides := stemCountByJobID[jobID][stem] > 1
-			parsedJobs, jobSyntaxErr := evaluateJob(doc, jobID, jobMap, policy, wfDispatchReady, collides, stemCollides)
-			if jobSyntaxErr != nil && firstErr == nil {
-				firstErr = jobSyntaxErr
-			}
-			report.Jobs = append(report.Jobs, parsedJobs...)
+		stem := workflowStem(u.WorkflowPath)
+		collides := wfCountByJobID[u.JobID] > 1
+		stemCollides := stemCountByJobID[u.JobID][stem] > 1
+		parsedJobs, jobSyntaxErr := evaluateJobUnit(u, policy, wfDispatchReady, collides, stemCollides)
+		if jobSyntaxErr != nil && firstErr == nil {
+			firstErr = jobSyntaxErr
 		}
+		if len(report.Jobs)+len(parsedJobs) > maxExpandedJobsPerRepo {
+			overflowReason := ReasonMatrixLimitExceeded
+			if u.IsInlined || u.HasCallerMatrix {
+				overflowReason = ReasonReusableWorkflowUnsupported
+			}
+			pj := ParsedJob{
+				WorkflowPath: u.WorkflowPath,
+				JobID:        u.JobID,
+				Triggers:     u.Triggers,
+				SecretTier:   SecretTierHostedOnly,
+				Reasons:      []string{overflowReason},
+			}
+			if u.HasCallerMatrix {
+				pj.MatrixLeg = u.CallerMatrixLeg.Values
+				pj.MatrixLabel = u.CallerMatrixLeg.Label
+			}
+			report.Jobs = append(report.Jobs, pj)
+			break
+		}
+		report.Jobs = append(report.Jobs, parsedJobs...)
 	}
 
 	finalizeSummary(report)
@@ -255,13 +350,15 @@ func parseSingleWorkflow(wfPath string, raw []byte) *parsedWorkflowDoc {
 		return doc
 	}
 
-	triggers, err := parseWorkflowTriggers(root)
+	trigMeta, err := parseWorkflowTriggersMeta(root)
 	if err != nil {
 		doc.FatalErr = fmt.Errorf("%s: %w: %v", wfPath, ErrYAMLSyntax, err)
 		doc.SyntaxFailEntry = true
 		return doc
 	}
-	doc.Triggers = triggers
+	doc.Triggers = trigMeta.Triggers
+	doc.WorkflowCall = trigMeta.WorkflowCall
+	doc.HasOtherTriggers = trigMeta.HasOtherTriggers
 
 	if envRaw, exists := root["env"]; exists && envRaw != nil {
 		envMap, ok := parseStringEnvMap(envRaw)
@@ -307,18 +404,19 @@ func parseSingleWorkflow(wfPath string, raw []byte) *parsedWorkflowDoc {
 	return doc
 }
 
-func evaluateJob(
-	doc *parsedWorkflowDoc,
-	jobID string,
-	jobMap map[string]any,
+func evaluateJobUnit(
+	unit concreteJobUnit,
 	policy *parsedPolicy,
 	wfDispatchReady bool,
 	jobIDCollides bool,
 	stemCollides bool,
 ) ([]ParsedJob, error) {
 	baseReasons := newReasonSet()
+	for _, r := range unit.PreFailReasons {
+		baseReasons.add(r)
+	}
 
-	jobPol, hasPolicy := policy.lookupJob(doc.Path, jobID)
+	jobPol, hasPolicy := policy.lookupJob(unit.WorkflowPath, unit.JobID, unit.CalleeChain)
 	if hasPolicy && jobPol.OptOut {
 		baseReasons.add(ReasonPolicyOptOut)
 	}
@@ -342,19 +440,26 @@ func evaluateJob(
 		}
 	}
 
-	// Reusable workflow callers (`uses:` at job level).
-	if usesRaw, exists := jobMap["uses"]; exists && usesRaw != nil {
-		baseReasons.add(ReasonReusableWorkflowUnsupported)
-		return []ParsedJob{
-			{
-				WorkflowPath: doc.Path,
-				JobID:        jobID,
-				Triggers:     doc.Triggers,
-				SecretTier:   SecretTierHostedOnly,
-				Reasons:      baseReasons.list(),
-			},
-		}, nil
+	// Failed reusable workflow callers have nil JobMap and fail closed immediately.
+	if unit.JobMap == nil {
+		if baseReasons.len() == 0 {
+			baseReasons.add(ReasonReusableWorkflowUnsupported)
+		}
+		pj := ParsedJob{
+			WorkflowPath: unit.WorkflowPath,
+			JobID:        unit.JobID,
+			Triggers:     unit.Triggers,
+			SecretTier:   SecretTierHostedOnly,
+			Reasons:      baseReasons.list(),
+		}
+		if unit.HasCallerMatrix {
+			pj.MatrixLeg = unit.CallerMatrixLeg.Values
+			pj.MatrixLabel = unit.CallerMatrixLeg.Label
+		}
+		return []ParsedJob{pj}, nil
 	}
+
+	jobMap := unit.JobMap
 
 	// Job-level service containers (`services:`).
 	if svcRaw, exists := jobMap["services"]; exists && svcRaw != nil {
@@ -363,9 +468,24 @@ func evaluateJob(
 		}
 	}
 
-	// Job-level `if:` condition must be absent or static literal true.
+	// Non-inlined job-level `if:` condition must be absent, static literal true,
+	// or a safe PR branch-ref condition (github.head_ref / base_ref / ref_name).
+	// Inlined callee job-level `if:` conditions were already evaluated in Pass 2.
 	if ifRaw, exists := jobMap["if"]; exists && ifRaw != nil {
-		validateConditionValue(ifRaw, baseReasons)
+		ifKind, condExpr, err := evaluateJobIf(ifRaw, false, nil)
+		if err != nil {
+			if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
+				baseReasons.add(ReasonUnconfiguredSecret)
+			}
+			baseReasons.add(ReasonDynamicExpressionUnsupported)
+		} else {
+			switch ifKind {
+			case jobIfStaticFalse:
+				baseReasons.add(ReasonDynamicExpressionUnsupported)
+			case jobIfDeferredPR:
+				unit.JobCondition = combineJobConditions(unit.JobCondition, condExpr)
+			}
+		}
 	}
 
 	// Job-level `continue-on-error:` must be absent or literal false.
@@ -374,32 +494,53 @@ func evaluateJob(
 	}
 
 	// Static strategy.matrix expansion (if present).
-	hasMatrix := false
+	hasMatrix := unit.HasCallerMatrix
 	var matrixLegs []expandedMatrixLeg
+	if hasMatrix {
+		matrixLegs = []expandedMatrixLeg{unit.CallerMatrixLeg}
+	}
+
 	if stratRaw, exists := jobMap["strategy"]; exists && stratRaw != nil {
 		stratMap, ok := stratRaw.(map[string]any)
 		if !ok {
 			baseReasons.add(ReasonDynamicMatrixUnsupported)
-			return []ParsedJob{
-				{
-					WorkflowPath: doc.Path,
-					JobID:        jobID,
-					Triggers:     doc.Triggers,
-					SecretTier:   SecretTierHostedOnly,
-					Reasons:      baseReasons.list(),
-				},
-			}, nil
+			pj := ParsedJob{
+				WorkflowPath: unit.WorkflowPath,
+				JobID:        unit.JobID,
+				Triggers:     unit.Triggers,
+				SecretTier:   SecretTierHostedOnly,
+				Reasons:      baseReasons.list(),
+			}
+			if unit.HasCallerMatrix {
+				pj.MatrixLeg = unit.CallerMatrixLeg.Values
+				pj.MatrixLabel = unit.CallerMatrixLeg.Label
+			}
+			return []ParsedJob{pj}, nil
 		}
 		if matRaw, hasMat := stratMap["matrix"]; hasMat && matRaw != nil {
+			if unit.HasCallerMatrix {
+				baseReasons.add(ReasonDynamicMatrixUnsupported)
+				return []ParsedJob{
+					{
+						WorkflowPath: unit.WorkflowPath,
+						JobID:        unit.JobID,
+						Triggers:     unit.Triggers,
+						MatrixLeg:    unit.CallerMatrixLeg.Values,
+						MatrixLabel:  unit.CallerMatrixLeg.Label,
+						SecretTier:   SecretTierHostedOnly,
+						Reasons:      baseReasons.list(),
+					},
+				}, nil
+			}
 			hasMatrix = true
 			legs, matReason := expandStaticMatrix(matRaw)
 			if matReason != "" {
 				baseReasons.add(matReason)
 				return []ParsedJob{
 					{
-						WorkflowPath: doc.Path,
-						JobID:        jobID,
-						Triggers:     doc.Triggers,
+						WorkflowPath: unit.WorkflowPath,
+						JobID:        unit.JobID,
+						Triggers:     unit.Triggers,
 						SecretTier:   SecretTierHostedOnly,
 						Reasons:      baseReasons.list(),
 					},
@@ -410,14 +551,14 @@ func evaluateJob(
 	}
 
 	if !hasMatrix {
-		pj, syntaxErr := evaluateJobInstance(doc, jobID, jobMap, baseReasons, effectiveTier, egressPolicy, declaredSecrets, jobIDCollides, stemCollides, false, expandedMatrixLeg{})
+		pj, syntaxErr := evaluateJobInstance(unit, jobPol, baseReasons, effectiveTier, egressPolicy, declaredSecrets, jobIDCollides, stemCollides, false, expandedMatrixLeg{})
 		return []ParsedJob{pj}, syntaxErr
 	}
 
 	out := make([]ParsedJob, 0, len(matrixLegs))
 	var firstSyntaxErr error
 	for _, leg := range matrixLegs {
-		pj, syntaxErr := evaluateJobInstance(doc, jobID, jobMap, baseReasons, effectiveTier, egressPolicy, declaredSecrets, jobIDCollides, stemCollides, true, leg)
+		pj, syntaxErr := evaluateJobInstance(unit, jobPol, baseReasons, effectiveTier, egressPolicy, declaredSecrets, jobIDCollides, stemCollides, true, leg)
 		if syntaxErr != nil && firstSyntaxErr == nil {
 			firstSyntaxErr = syntaxErr
 		}
@@ -427,9 +568,8 @@ func evaluateJob(
 }
 
 func evaluateJobInstance(
-	doc *parsedWorkflowDoc,
-	jobID string,
-	jobMap map[string]any,
+	unit concreteJobUnit,
+	jobPol jobPolicy,
 	baseReasons *reasonSet,
 	effectiveTier SecretTier,
 	egressPolicy *EgressPolicy,
@@ -444,29 +584,70 @@ func evaluateJobInstance(
 	recordSyntaxErr := func(detail string) {
 		reasons.add(ReasonYAMLSyntaxError)
 		if syntaxErr == nil {
-			syntaxErr = fmt.Errorf("%s: job %q: %w: %s", doc.Path, jobID, ErrYAMLSyntax, detail)
+			syntaxErr = fmt.Errorf("%s: job %q: %w: %s", unit.WorkflowPath, unit.JobID, ErrYAMLSyntax, detail)
 		}
+	}
+
+	jobMap := unit.JobMap
+
+	// Caller strategy.matrix values apply only to the caller's own `with:` inputs
+	// and final MatrixLeg/CheckRunName metadata; they must never substitute into
+	// callee-level `matrix.*` fields.
+	evalHasMatrix := hasMatrix && !unit.HasCallerMatrix
+	var evalLeg map[string]any
+	if evalHasMatrix {
+		evalLeg = leg.Values
 	}
 
 	// 0. Validate runs-on for runtime expressions and secrets.
 	if runsOnRaw, exists := jobMap["runs-on"]; exists && runsOnRaw != nil {
-		validateRunsOn(runsOnRaw, hasMatrix, leg.Values, effectiveTier, declaredSecrets, reasons)
+		validateRunsOn(runsOnRaw, unit.IsInlined, unit.Inputs, evalHasMatrix, evalLeg, effectiveTier, declaredSecrets, unit.SecretRemap, reasons)
 	}
 
-	// 1. Container configuration and digest pinning.
-	imageDigest, containerOptions, containerEnv := evaluateContainer(
-		jobMap["container"],
-		hasMatrix,
-		leg.Values,
-		effectiveTier,
-		declaredSecrets,
-		reasons,
-		recordSyntaxErr,
-	)
+	// 1. Container configuration and digest pinning (honoring base-branch
+	// container_override; repository-level defaults.container_override applies
+	// only when the job does not declare its own workflow container:).
+	var imageDigest string
+	var containerOptions string
+	var containerEnv map[string]string
+	useOverride := jobPol.ContainerOverride != nil && (!jobPol.ContainerOverrideFromDefault || jobMap["container"] == nil)
+	if useOverride {
+		if jobMap["container"] != nil {
+			inspectWorkflowContainerSafety(
+				jobMap["container"],
+				unit.IsInlined,
+				unit.Inputs,
+				evalHasMatrix,
+				evalLeg,
+				effectiveTier,
+				declaredSecrets,
+				unit.SecretRemap,
+				reasons,
+				recordSyntaxErr,
+			)
+		}
+		imageDigest = jobPol.ContainerOverride.ImageDigest
+		containerOptions = jobPol.ContainerOverride.Options
+		containerEnv = make(map[string]string, len(jobPol.ContainerOverride.Env))
+		maps.Copy(containerEnv, jobPol.ContainerOverride.Env)
+	} else {
+		imageDigest, containerOptions, containerEnv = evaluateContainer(
+			jobMap["container"],
+			unit.IsInlined,
+			unit.Inputs,
+			evalHasMatrix,
+			evalLeg,
+			effectiveTier,
+			declaredSecrets,
+			unit.SecretRemap,
+			reasons,
+			recordSyntaxErr,
+		)
+	}
 
 	// 2. Workflow-level env is checked WITHOUT job-level matrix substitution
 	// before merging job-level env (which may use matrix expressions).
-	wfEnv := processEnvMap(doc.Env, false, nil, true, effectiveTier, declaredSecrets, reasons)
+	wfEnv := processEnvMap(unit.WorkflowEnv, unit.IsInlined, unit.Inputs, false, nil, true, effectiveTier, declaredSecrets, unit.SecretRemap, reasons)
 	mergedEnv := make(map[string]string, len(wfEnv))
 	maps.Copy(mergedEnv, wfEnv)
 
@@ -475,7 +656,7 @@ func evaluateJobInstance(
 		if !ok {
 			recordSyntaxErr("job env must be a mapping of scalar values")
 		} else {
-			processedJobEnv := processEnvMap(jobEnv, hasMatrix, leg.Values, true, effectiveTier, declaredSecrets, reasons)
+			processedJobEnv := processEnvMap(jobEnv, unit.IsInlined, unit.Inputs, evalHasMatrix, evalLeg, true, effectiveTier, declaredSecrets, unit.SecretRemap, reasons)
 			maps.Copy(mergedEnv, processedJobEnv)
 		}
 	}
@@ -485,24 +666,29 @@ func evaluateJobInstance(
 	if !ok {
 		recordSyntaxErr("job defaults must be a mapping")
 	}
-	defaultShell := doc.DefaultShell
+	defaultShell := unit.DefaultShell
 	if jobDefaults.Shell != "" {
 		defaultShell = jobDefaults.Shell
 	}
-	defaultWorkdir := doc.DefaultWorkdir
+	defaultWorkdir := unit.DefaultWorkdir
 	if jobDefaults.Workdir != "" {
 		defaultWorkdir = jobDefaults.Workdir
 	}
 
-	// 4. Steps validation, leading default checkout stripping, and normalization.
+	// 4. Steps validation, policy ignore_steps & pure-cache stripping, leading
+	// default checkout stripping, and normalization.
 	canonicalSteps := evaluateSteps(
 		jobMap["steps"],
 		defaultShell,
 		defaultWorkdir,
-		hasMatrix,
-		leg.Values,
+		unit.IsInlined,
+		unit.Inputs,
+		evalHasMatrix,
+		evalLeg,
 		effectiveTier,
 		declaredSecrets,
+		unit.SecretRemap,
+		jobPol.IgnoreSteps,
 		reasons,
 		recordSyntaxErr,
 	)
@@ -513,9 +699,10 @@ func evaluateJobInstance(
 	}
 
 	pj := ParsedJob{
-		WorkflowPath: doc.Path,
-		JobID:        jobID,
-		Triggers:     doc.Triggers,
+		WorkflowPath: unit.WorkflowPath,
+		JobID:        unit.JobID,
+		Triggers:     unit.Triggers,
+		JobCondition: unit.JobCondition,
 		ImageDigest:  imageDigest,
 	}
 	if hasMatrix {
@@ -531,15 +718,16 @@ func evaluateJobInstance(
 	}
 
 	pj.SecretTier = effectiveTier
-	pj.CheckRunName = buildCheckRunName(doc.Path, jobID, jobIDCollides, stemCollides, hasMatrix, leg.Label)
+	pj.CheckRunName = buildCheckRunName(unit.WorkflowPath, unit.JobID, jobIDCollides, stemCollides, hasMatrix, leg.Label)
 	if effectiveTier == SecretTier1B {
 		pj.EgressPolicy = cloneEgressPolicy(egressPolicy)
 	}
 
 	// Build Canonical Object v1 and hash with RFC 8785 (JCS) + SHA-256.
 	canonicalObj := buildCanonicalObjectV1(
-		doc.Path,
-		jobID,
+		unit.WorkflowPath,
+		unit.JobID,
+		unit.JobCondition,
 		hasMatrix,
 		leg.Values,
 		imageDigest,
@@ -549,6 +737,7 @@ func evaluateJobInstance(
 		canonicalSteps,
 		effectiveTier,
 		pj.EgressPolicy,
+		jobPol.IgnoreSteps,
 	)
 
 	canonicalJSON, err := MarshalJCS(canonicalObj)
@@ -558,7 +747,7 @@ func evaluateJobInstance(
 		pj.CheckRunName = ""
 		pj.EgressPolicy = nil
 		pj.Reasons = []string{ReasonYAMLSyntaxError}
-		return pj, fmt.Errorf("%s: job %q: %w: %v", doc.Path, jobID, ErrYAMLSyntax, err)
+		return pj, fmt.Errorf("%s: job %q: %w: %v", unit.WorkflowPath, unit.JobID, ErrYAMLSyntax, err)
 	}
 
 	sum := sha256.Sum256(canonicalJSON)
@@ -567,21 +756,75 @@ func evaluateJobInstance(
 	return pj, syntaxErr
 }
 
-func validateRunsOn(
+func inspectWorkflowContainerSafety(
 	raw any,
+	isInlined bool,
+	inputs map[string]any,
 	hasMatrix bool,
 	leg map[string]any,
 	effectiveTier SecretTier,
 	declaredSecrets map[string]struct{},
+	secretRemap map[string]string,
+	reasons *reasonSet,
+	recordSyntaxErr func(string),
+) {
+	switch c := raw.(type) {
+	case string:
+		resolveTemplateString(c, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+	case map[string]any:
+		if imgRaw, exists := c["image"]; exists && imgRaw != nil {
+			if s, ok := scalarToString(imgRaw); ok {
+				resolveTemplateString(s, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+			} else {
+				recordSyntaxErr("container.image must be a scalar string")
+			}
+		}
+		if creds, exists := c["credentials"]; exists && creds != nil {
+			reasons.add(ReasonContainerCredentialsUnsupported)
+		}
+		if ports, exists := c["ports"]; exists && ports != nil {
+			if seq, ok := ports.([]any); !ok || len(seq) > 0 {
+				reasons.add(ReasonContainerPortsUnsupported)
+			}
+		}
+		if vols, exists := c["volumes"]; exists && vols != nil {
+			inspectContainerVolumes(vols, reasons)
+		}
+		if envRaw, exists := c["env"]; exists && envRaw != nil {
+			if envMap, ok := parseStringEnvMap(envRaw); ok {
+				processEnvMap(envMap, isInlined, inputs, hasMatrix, leg, true, effectiveTier, declaredSecrets, secretRemap, reasons)
+			} else {
+				recordSyntaxErr("container.env must be a mapping of scalar values")
+			}
+		}
+		if optsVal, exists := c["options"]; exists && optsVal != nil {
+			if s, ok := scalarToString(optsVal); ok {
+				if strings.TrimSpace(s) != "" {
+					subOpts, _ := resolveTemplateString(s, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+					inspectContainerOptions(subOpts, reasons)
+				}
+			} else {
+				recordSyntaxErr("container.options must be a scalar string")
+			}
+		}
+	default:
+		recordSyntaxErr("container must be a string or mapping")
+	}
+}
+
+func validateRunsOn(
+	raw any,
+	isInlined bool,
+	inputs map[string]any,
+	hasMatrix bool,
+	leg map[string]any,
+	effectiveTier SecretTier,
+	declaredSecrets map[string]struct{},
+	secretRemap map[string]string,
 	reasons *reasonSet,
 ) {
 	checkStr := func(s string) {
-		sub, ok := substituteMatrixExpressions(s, leg, hasMatrix)
-		if !ok {
-			reasons.add(ReasonDynamicExpressionUnsupported)
-			return
-		}
-		processStringExpressions(sub, false, effectiveTier, declaredSecrets, reasons)
+		resolveTemplateString(s, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
 	}
 
 	switch v := raw.(type) {
@@ -597,7 +840,7 @@ func validateRunsOn(
 		}
 	case map[string]any:
 		for _, val := range v {
-			validateRunsOn(val, hasMatrix, leg, effectiveTier, declaredSecrets, reasons)
+			validateRunsOn(val, isInlined, inputs, hasMatrix, leg, effectiveTier, declaredSecrets, secretRemap, reasons)
 		}
 	default:
 		if s, ok := scalarToString(v); ok {
@@ -610,10 +853,13 @@ func validateRunsOn(
 
 func evaluateContainer(
 	raw any,
+	isInlined bool,
+	inputs map[string]any,
 	hasMatrix bool,
 	leg map[string]any,
 	effectiveTier SecretTier,
 	declaredSecrets map[string]struct{},
+	secretRemap map[string]string,
 	reasons *reasonSet,
 	recordSyntaxErr func(string),
 ) (imageDigest string, normOptions string, containerEnv map[string]string) {
@@ -664,7 +910,7 @@ func evaluateContainer(
 
 		if envRaw, exists := c["env"]; exists && envRaw != nil {
 			if envMap, ok := parseStringEnvMap(envRaw); ok {
-				containerEnv = processEnvMap(envMap, hasMatrix, leg, true, effectiveTier, declaredSecrets, reasons)
+				containerEnv = processEnvMap(envMap, isInlined, inputs, hasMatrix, leg, true, effectiveTier, declaredSecrets, secretRemap, reasons)
 			} else {
 				recordSyntaxErr("container.env must be a mapping of scalar values")
 			}
@@ -675,29 +921,19 @@ func evaluateContainer(
 	}
 
 	if rawOptions != "" {
-		subOpts, ok := substituteMatrixExpressions(rawOptions, leg, hasMatrix)
-		if !ok {
-			reasons.add(ReasonDynamicExpressionUnsupported)
-		} else {
-			subOpts = processStringExpressions(subOpts, false, effectiveTier, declaredSecrets, reasons)
-			inspectContainerOptions(subOpts, reasons)
-			normOptions = strings.Join(strings.Fields(subOpts), " ")
-		}
+		subOpts, _ := resolveTemplateString(rawOptions, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+		inspectContainerOptions(subOpts, reasons)
+		normOptions = strings.Join(strings.Fields(subOpts), " ")
 	}
 
 	if rawImage != "" {
-		subImg, ok := substituteMatrixExpressions(rawImage, leg, hasMatrix)
-		if !ok {
-			reasons.add(ReasonDynamicExpressionUnsupported)
-		} else {
-			subImg = processStringExpressions(subImg, false, effectiveTier, declaredSecrets, reasons)
-			if !strings.Contains(subImg, "${{") {
-				norm, err := NormalizeImageDigest(subImg)
-				if err != nil {
-					reasons.add(ReasonContainerUnpinned)
-				} else {
-					imageDigest = norm
-				}
+		subImg, hadUnresolved := resolveTemplateString(rawImage, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+		if !hadUnresolved {
+			norm, err := NormalizeImageDigest(subImg)
+			if err != nil {
+				reasons.add(ReasonContainerUnpinned)
+			} else {
+				imageDigest = norm
 			}
 		}
 	}
@@ -856,10 +1092,14 @@ func evaluateSteps(
 	stepsRaw any,
 	defaultShell string,
 	defaultWorkdir string,
+	isInlined bool,
+	inputs map[string]any,
 	hasMatrix bool,
 	leg map[string]any,
 	effectiveTier SecretTier,
 	declaredSecrets map[string]struct{},
+	secretRemap map[string]string,
+	ignoreSteps []string,
 	reasons *reasonSet,
 	recordSyntaxErr func(string),
 ) []any {
@@ -883,18 +1123,48 @@ func evaluateSteps(
 			continue
 		}
 
-		// Step-level if: condition must be absent or static literal true.
-		if ifRaw, exists := stepMap["if"]; exists && ifRaw != nil {
-			validateConditionValue(ifRaw, reasons)
+		usesRaw, hasUses := stepMap["uses"]
+		runRaw, hasRun := stepMap["run"]
+
+		// 1. Policy ignore_steps check on pure uses: steps BEFORE if:,
+		// continue-on-error, or secret checks. Never matches run: steps, and
+		// never ignores steps with unresolved expressions in uses:.
+		if len(ignoreSteps) > 0 && hasUses && usesRaw != nil && !(hasRun && runRaw != nil) {
+			if usesStr, ok := scalarToString(usesRaw); ok && strings.TrimSpace(usesStr) != "" {
+				usesSub, okSub, hasOther := resolveInputOrMatrixOnce(usesStr, isInlined, inputs, hasMatrix, leg)
+				if okSub && !hasOther && matchesIgnoredStep(usesSub, ignoreSteps) {
+					continue
+				}
+			}
 		}
 
-		// Step-level continue-on-error must be absent or literal false.
+		// 2. Step-level if: condition (passing-run status checks `success()` and
+		// `!cancelled()` are always true for any zero-exit run; inlined callees
+		// fold static inputs.* expressions and omit statically false steps;
+		// non-inlined jobs enforce strict literal true otherwise).
+		if ifRaw, exists := stepMap["if"]; exists && ifRaw != nil {
+			if isSafePassingStepCondition(ifRaw) {
+				// Always true on non-cancelled passing runs.
+			} else if isInlined {
+				cond, err := evaluateStaticIf(ifRaw, inputs)
+				if err != nil {
+					if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
+						reasons.add(ReasonUnconfiguredSecret)
+					}
+					reasons.add(ReasonDynamicExpressionUnsupported)
+				} else if !cond {
+					// Statically false step in an inlined callee is omitted cleanly.
+					continue
+				}
+			} else {
+				validateConditionValue(ifRaw, reasons)
+			}
+		}
+
+		// 3. Step-level continue-on-error must be absent or literal false.
 		if coeRaw, exists := stepMap["continue-on-error"]; exists && coeRaw != nil {
 			validateContinueOnError(coeRaw, reasons)
 		}
-
-		usesRaw, hasUses := stepMap["uses"]
-		runRaw, hasRun := stepMap["run"]
 
 		if hasUses && usesRaw != nil {
 			usesStr, ok := scalarToString(usesRaw)
@@ -906,16 +1176,16 @@ func evaluateSteps(
 				reasons.add(ReasonUnsupportedUsesAction)
 				continue
 			}
-			usesSub, ok := substituteMatrixExpressions(usesStr, leg, hasMatrix)
-			if !ok {
-				reasons.add(ReasonDynamicExpressionUnsupported)
-				continue
-			}
-			usesSub = processStringExpressions(usesSub, false, effectiveTier, declaredSecrets, reasons)
+			usesSub, _ := resolveTemplateString(usesStr, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
 			usesTrim := strings.TrimSpace(usesSub)
 			lowerUses := strings.ToLower(usesTrim)
 
-			if strings.HasPrefix(lowerUses, "actions/cache@") || strings.HasPrefix(lowerUses, "actions/cache/") || lowerUses == "actions/cache" {
+			if isPureCacheAction(usesTrim) {
+				validatePureCacheStep(idx, stepMap["with"], stepMap["env"], isInlined, inputs, hasMatrix, leg, reasons, recordSyntaxErr)
+				// Safe pure-cache steps are stripped from hashed steps[].
+				continue
+			}
+			if isCacheLikeAction(usesTrim) {
 				reasons.add(ReasonActionsCacheUnsupported)
 				continue
 			}
@@ -926,10 +1196,10 @@ func evaluateSteps(
 				if checkoutCount > 1 || seenRun || ref == "" {
 					reasons.add(ReasonNonDefaultCheckout)
 				}
-				validateCheckoutWith(stepMap["with"], reasons)
+				validateCheckoutWith(stepMap["with"], isInlined, inputs, reasons)
 				if stepEnvRaw, exists := stepMap["env"]; exists && stepEnvRaw != nil {
 					if envMap, ok := parseStringEnvMap(stepEnvRaw); ok {
-						processEnvMap(envMap, hasMatrix, leg, true, effectiveTier, declaredSecrets, reasons)
+						processEnvMap(envMap, isInlined, inputs, hasMatrix, leg, true, effectiveTier, declaredSecrets, secretRemap, reasons)
 					} else {
 						recordSyntaxErr(fmt.Sprintf("step %d env must be a mapping of scalar values", idx))
 					}
@@ -952,12 +1222,7 @@ func evaluateSteps(
 
 			// Normalize CRLF -> LF while preserving exact command bytes.
 			runStr = strings.ReplaceAll(runStr, "\r\n", "\n")
-			runSub, ok := substituteMatrixExpressions(runStr, leg, hasMatrix)
-			if !ok {
-				reasons.add(ReasonDynamicExpressionUnsupported)
-			} else {
-				runStr = processStringExpressions(runSub, true, effectiveTier, declaredSecrets, reasons)
-			}
+			runStr, _ = resolveTemplateString(runStr, isInlined, inputs, hasMatrix, leg, true, effectiveTier, declaredSecrets, secretRemap, reasons)
 
 			shellStr := defaultShell
 			if shRaw, exists := stepMap["shell"]; exists && shRaw != nil {
@@ -970,14 +1235,9 @@ func evaluateSteps(
 			if shellStr == "" {
 				shellStr = DefaultShell
 			} else {
-				shSub, ok := substituteMatrixExpressions(shellStr, leg, hasMatrix)
-				if !ok {
-					reasons.add(ReasonDynamicExpressionUnsupported)
-				} else {
-					shellStr = processStringExpressions(shSub, false, effectiveTier, declaredSecrets, reasons)
-					if strings.TrimSpace(shellStr) == "" {
-						shellStr = DefaultShell
-					}
+				shellStr, _ = resolveTemplateString(shellStr, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+				if strings.TrimSpace(shellStr) == "" {
+					shellStr = DefaultShell
 				}
 			}
 
@@ -992,19 +1252,14 @@ func evaluateSteps(
 			if workdirStr == "" {
 				workdirStr = DefaultWorkingDirectory
 			} else {
-				wdSub, ok := substituteMatrixExpressions(workdirStr, leg, hasMatrix)
-				if !ok {
-					reasons.add(ReasonDynamicExpressionUnsupported)
-				} else {
-					workdirStr = processStringExpressions(wdSub, false, effectiveTier, declaredSecrets, reasons)
-					workdirStr = normalizeWorkingDirectory(workdirStr)
-				}
+				workdirStr, _ = resolveTemplateString(workdirStr, isInlined, inputs, hasMatrix, leg, false, effectiveTier, declaredSecrets, secretRemap, reasons)
+				workdirStr = normalizeWorkingDirectory(workdirStr)
 			}
 
 			stepEnv := map[string]string{}
 			if stepEnvRaw, exists := stepMap["env"]; exists && stepEnvRaw != nil {
 				if parsed, ok := parseStringEnvMap(stepEnvRaw); ok {
-					stepEnv = processEnvMap(parsed, hasMatrix, leg, true, effectiveTier, declaredSecrets, reasons)
+					stepEnv = processEnvMap(parsed, isInlined, inputs, hasMatrix, leg, true, effectiveTier, declaredSecrets, secretRemap, reasons)
 				} else {
 					recordSyntaxErr(fmt.Sprintf("step %d env must be a mapping of scalar values", idx))
 				}
@@ -1026,7 +1281,7 @@ func evaluateSteps(
 	return canonicalSteps
 }
 
-func validateCheckoutWith(withRaw any, reasons *reasonSet) {
+func validateCheckoutWith(withRaw any, isInlined bool, inputs map[string]any, reasons *reasonSet) {
 	if withRaw == nil {
 		return
 	}
@@ -1038,22 +1293,39 @@ func validateCheckoutWith(withRaw any, reasons *reasonSet) {
 	}
 	for k, v := range withMap {
 		checkSecretsInValue(v, reasons)
-		if containsExpressionRecursive(v) {
+		val := v
+		if isInlined {
+			if s, isStr := val.(string); isStr {
+				sub, okSub, hasOther := resolveInputOrMatrixOnce(s, true, inputs, false, nil)
+				if !okSub || hasOther {
+					reasons.add(ReasonNonDefaultCheckout)
+					continue
+				}
+				val = sub
+			}
+		} else if containsExpressionRecursive(val) {
 			reasons.add(ReasonNonDefaultCheckout)
 			continue
 		}
-		switch k {
+		switch strings.ToLower(k) {
 		case "persist-credentials", "show-progress", "set-safe-directory":
-			if !isBoolOrBoolString(v) {
+			if !isBoolOrBoolString(val) {
 				reasons.add(ReasonNonDefaultCheckout)
 			}
 		case "fetch-depth":
-			if !isOneValue(v) {
+			if !isOneValue(val) {
 				reasons.add(ReasonNonDefaultCheckout)
 			}
 		case "clean":
-			if !isTrueValue(v) {
+			if !isTrueValue(val) {
 				reasons.add(ReasonNonDefaultCheckout)
+			}
+		case "ref":
+			// An empty ref ("") or nil is equivalent to omitting ref: in actions/checkout.
+			if val != nil {
+				if s, ok := val.(string); !ok || s != "" {
+					reasons.add(ReasonNonDefaultCheckout)
+				}
 			}
 		default:
 			reasons.add(ReasonNonDefaultCheckout)
@@ -1155,11 +1427,14 @@ func validateContinueOnError(v any, reasons *reasonSet) {
 
 func processEnvMap(
 	env map[string]string,
+	isInlined bool,
+	inputs map[string]any,
 	hasMatrix bool,
 	leg map[string]any,
 	allowDeclaredSecrets bool,
 	effectiveTier SecretTier,
 	declaredSecrets map[string]struct{},
+	secretRemap map[string]string,
 	reasons *reasonSet,
 ) map[string]string {
 	out := make(map[string]string, len(env))
@@ -1177,13 +1452,8 @@ func processEnvMap(
 				reasons.add(ReasonUnconfiguredSecret)
 			}
 		}
-		subVal, ok := substituteMatrixExpressions(val, leg, hasMatrix)
-		if !ok {
-			reasons.add(ReasonDynamicExpressionUnsupported)
-			out[k] = val
-			continue
-		}
-		out[k] = processStringExpressions(subVal, allowDeclaredSecrets, effectiveTier, declaredSecrets, reasons)
+		resolved, _ := resolveTemplateString(val, isInlined, inputs, hasMatrix, leg, allowDeclaredSecrets, effectiveTier, declaredSecrets, secretRemap, reasons)
+		out[k] = resolved
 	}
 	return out
 }
@@ -1213,74 +1483,6 @@ func findExprClose(s string, from int) int {
 		}
 	}
 	return -1
-}
-
-// processStringExpressions validates every remaining ${{ ... }} expression
-// after static matrix substitution, normalizing whitespace inside declared
-// Tier-1B ${{ secrets.<NAME> }} references and rejecting all undeclared secrets,
-// unclosed expressions, or runtime expressions fail-closed.
-func processStringExpressions(
-	s string,
-	allowDeclaredSecrets bool,
-	effectiveTier SecretTier,
-	declaredSecrets map[string]struct{},
-	reasons *reasonSet,
-) string {
-	if !strings.Contains(s, "${{") {
-		return s
-	}
-
-	var b strings.Builder
-	b.Grow(len(s))
-	i := 0
-	for i < len(s) {
-		start := strings.Index(s[i:], "${{")
-		if start == -1 {
-			b.WriteString(s[i:])
-			break
-		}
-		start += i
-		end := findExprClose(s, start+3)
-		if end == -1 {
-			// Fail closed on unclosed "${{" expression.
-			reasons.add(ReasonDynamicExpressionUnsupported)
-			if secretMentionPattern.MatchString(s[start+3:]) {
-				reasons.add(ReasonUnconfiguredSecret)
-			}
-			b.WriteString(s[i:])
-			break
-		}
-
-		b.WriteString(s[i:start])
-		inner := strings.TrimSpace(s[start+3 : end])
-
-		if m := secretPureExprPattern.FindStringSubmatch(inner); m != nil {
-			secretName := m[1]
-			_, declared := declaredSecrets[secretName]
-			if effectiveTier == SecretTier1B && declared {
-				if allowDeclaredSecrets {
-					b.WriteString("${{ secrets.")
-					b.WriteString(secretName)
-					b.WriteString(" }}")
-				} else {
-					reasons.add(ReasonDynamicExpressionUnsupported)
-					b.WriteString(s[start : end+2])
-				}
-			} else {
-				reasons.add(ReasonUnconfiguredSecret)
-				b.WriteString(s[start : end+2])
-			}
-		} else {
-			if secretMentionPattern.MatchString(inner) {
-				reasons.add(ReasonUnconfiguredSecret)
-			}
-			reasons.add(ReasonDynamicExpressionUnsupported)
-			b.WriteString(s[start : end+2])
-		}
-
-		i = end + 2
-	}
-	return b.String()
 }
 
 func parseStringEnvMap(raw any) (map[string]string, bool) {
@@ -1376,6 +1578,7 @@ func buildCheckRunName(wfPath, jobID string, collides, stemCollides, hasMatrix b
 func buildCanonicalObjectV1(
 	wfPath string,
 	jobID string,
+	jobCondition string,
 	hasMatrix bool,
 	matrixLeg map[string]any,
 	imageDigest string,
@@ -1385,6 +1588,7 @@ func buildCanonicalObjectV1(
 	steps []any,
 	secretTier SecretTier,
 	egressPolicy *EgressPolicy,
+	ignoredSteps []string,
 ) map[string]any {
 	if containerEnv == nil {
 		containerEnv = map[string]string{}
@@ -1437,6 +1641,12 @@ func buildCanonicalObjectV1(
 			matrixLeg = map[string]any{}
 		}
 		obj["matrix_leg"] = matrixLeg
+	}
+	if len(ignoredSteps) > 0 {
+		obj["ignored_steps"] = ignoredSteps
+	}
+	if jobCondition != "" {
+		obj["job_condition"] = jobCondition
 	}
 	return obj
 }

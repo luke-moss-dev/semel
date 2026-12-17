@@ -8,17 +8,18 @@ import "errors"
 
 // Canonical specification format, limits, and defaults.
 const (
-	SchemaVersionV1         = "1"
-	MaxWorkflowFiles        = 64
-	MaxFileBytes            = 524288 // 512 KiB per YAML file
-	MaxMatrixLegsPerJob     = 256
-	MaxYAMLDepth            = 64
-	MaxExpandedYAMLNodes    = 10000
-	DefaultRegistry         = "ghcr.io"
-	DefaultShell            = "default"
-	DefaultWorkingDirectory = "."
-	PolicyFilePath          = ".semel/policy.yml"
-	TrustRootsFilePath      = ".semel/trust-roots.yml"
+	SchemaVersionV1          = "1"
+	MaxWorkflowFiles         = 64
+	MaxFileBytes             = 524288 // 512 KiB per YAML file
+	MaxMatrixLegsPerJob      = 256
+	MaxReusableWorkflowDepth = 4
+	MaxYAMLDepth             = 64
+	MaxExpandedYAMLNodes     = 10000
+	DefaultRegistry          = "ghcr.io"
+	DefaultShell             = "default"
+	DefaultWorkingDirectory  = "."
+	PolicyFilePath           = ".semel/policy.yml"
+	TrustRootsFilePath       = ".semel/trust-roots.yml"
 )
 
 // SecretTier classifies whether a job can run locally without secrets, with
@@ -156,6 +157,7 @@ type ParsedJob struct {
 	WorkflowPath  string           `json:"workflow_path"`
 	JobID         string           `json:"job_id"`
 	Triggers      WorkflowTriggers `json:"triggers"`
+	JobCondition  string           `json:"job_condition,omitempty"`
 	MatrixLeg     map[string]any   `json:"matrix_leg,omitempty"`
 	MatrixLabel   string           `json:"matrix_label,omitempty"`
 	CheckRunName  string           `json:"check_run_name,omitempty"`
@@ -165,6 +167,15 @@ type ParsedJob struct {
 	EgressPolicy  *EgressPolicy    `json:"egress_policy,omitempty"`
 	Reasons       []string         `json:"reasons,omitempty"`
 	CanonicalJSON []byte           `json:"-"`
+}
+
+// PRRefContext supplies pull-request branch reference metadata for evaluating
+// safe job-level branch-ref conditions (github.head_ref, github.base_ref,
+// github.ref_name) at PR gate time.
+type PRRefContext struct {
+	HeadRef string
+	BaseRef string
+	RefName string
 }
 
 // CoverageSummary summarizes eligible versus Hosted-Only jobs and reason counts.

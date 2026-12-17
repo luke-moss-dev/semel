@@ -567,6 +567,10 @@ jobs:
     container: ` + testPinnedImg + `
     steps:
       - uses: actions/cache@v4
+        with:
+          path: ~/.cache
+          key: test-cache
+          fail-on-cache-miss: true
       - run: go test ./...
   reusable:
     uses: org/repo/.github/workflows/reusable.yml@main
@@ -1454,12 +1458,29 @@ jobs:
 }
 
 func FuzzParseRepository(f *testing.F) {
-	f.Add([]byte("on: pull_request\njobs:\n  test:\n    container: "+testPinnedImg+"\n    steps:\n      - run: go test ./...\n"), []byte(""))
-	f.Add([]byte("on:\n  pull_request:\n    paths: ['**/*.go']\njobs:\n  m:\n    strategy:\n      matrix:\n        a: [1, 2]\n    container: "+testPinnedImg+"\n    steps:\n      - run: echo ${{ matrix.a }}\n"), []byte("schema_version: 1\nmode: auto\n"))
-	f.Add([]byte("a: &a [1, 2]\nb: [*a, *a]\n"), []byte("schema_version: 2\n"))
+	f.Add(
+		[]byte("on: pull_request\njobs:\n  test:\n    container: "+testPinnedImg+"\n    steps:\n      - run: go test ./...\n"),
+		[]byte(""),
+		[]byte(""),
+	)
+	f.Add(
+		[]byte("on:\n  pull_request:\n    paths: ['**/*.go']\njobs:\n  m:\n    strategy:\n      matrix:\n        a: [1, 2]\n    container: "+testPinnedImg+"\n    steps:\n      - run: echo ${{ matrix.a }}\n"),
+		[]byte(""),
+		[]byte("schema_version: 1\nmode: auto\n"),
+	)
+	f.Add(
+		[]byte("on: pull_request\njobs:\n  ci:\n    uses: ./.github/workflows/_callee.yml\n    with:\n      area: api\n    secrets: inherit\n"),
+		[]byte("on:\n  workflow_call:\n    inputs:\n      area:\n        type: string\n        required: true\njobs:\n  build:\n    if: ${{ inputs.area == 'api' }}\n    container: "+testPinnedImg+"\n    steps:\n      - uses: actions/cache@v4\n      - run: echo ${{ inputs.area }}\n"),
+		[]byte("schema_version: 1\njobs:\n  .github/workflows/_callee.yml::build:\n    ignore_steps: [cachix/install-nix-action]\n"),
+	)
+	f.Add([]byte("a: &a [1, 2]\nb: [*a, *a]\n"), []byte("on: workflow_call\njobs:\n  c:\n    uses: ./.github/workflows/ci.yml\n"), []byte("schema_version: 2\n"))
 
-	f.Fuzz(func(t *testing.T, wfBytes, polBytes []byte) {
-		rep, _ := ParseRepository(map[string][]byte{".github/workflows/ci.yml": wfBytes}, ParseOptions{PolicyBytes: polBytes})
+	f.Fuzz(func(t *testing.T, wfBytes, calleeBytes, polBytes []byte) {
+		wfs := map[string][]byte{".github/workflows/ci.yml": wfBytes}
+		if len(calleeBytes) > 0 {
+			wfs[".github/workflows/_callee.yml"] = calleeBytes
+		}
+		rep, _ := ParseRepository(wfs, ParseOptions{PolicyBytes: polBytes})
 		if rep == nil {
 			t.Fatalf("ParseRepository returned nil report")
 		}

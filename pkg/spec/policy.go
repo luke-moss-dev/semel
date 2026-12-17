@@ -258,6 +258,11 @@ var (
 	ignoreStepSegmentPattern = regexp.MustCompile(`^[a-z0-9._-]+$`)
 )
 
+type policyDefaults struct {
+	ContainerOverride *containerOverride
+	IgnoreSteps       []string
+}
+
 type parsedPolicy struct {
 	SchemaVersion                int
 	Mode                         PolicyMode
@@ -265,6 +270,7 @@ type parsedPolicy struct {
 	DispatchWorkflow             string
 	Registry                     string
 	ZeroServerAllowTrustFileOnly bool
+	Defaults                     policyDefaults
 	Jobs                         map[string]jobPolicy
 }
 
@@ -280,11 +286,13 @@ type calleeRef struct {
 }
 
 type jobPolicy struct {
-	OptOut            bool
-	Tier              SecretTier
-	EgressPolicy      *EgressPolicy
-	ContainerOverride *containerOverride
-	IgnoreSteps       []string
+	OptOut                       bool
+	Tier                         SecretTier
+	EgressPolicy                 *EgressPolicy
+	ContainerOverride            *containerOverride
+	ContainerOverrideFromDefault bool
+	IgnoreSteps                  []string
+	HasIgnoreSteps               bool
 }
 
 func defaultParsedPolicy() *parsedPolicy {
@@ -354,6 +362,34 @@ func parsePolicyBytes(raw []byte) (*parsedPolicy, error) {
 	if v, ok := obj["zero_server_allow_trust_file_only_revocation"].(bool); ok {
 		pol.ZeroServerAllowTrustFileOnly = v
 	}
+	if defRaw, exists := obj["defaults"]; exists && defRaw != nil {
+		defMap, ok := defRaw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: defaults must be a mapping", ErrPolicySchema)
+		}
+		if coRaw, hasCO := defMap["container_override"]; hasCO && coRaw != nil {
+			coMap, ok := coRaw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: defaults.container_override must be a mapping", ErrPolicySchema)
+			}
+			co, err := parseContainerOverride("defaults", coMap)
+			if err != nil {
+				return nil, err
+			}
+			pol.Defaults.ContainerOverride = co
+		}
+		if igRaw, hasIG := defMap["ignore_steps"]; hasIG && igRaw != nil {
+			igSlice, ok := igRaw.([]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: defaults.ignore_steps must be an array of action prefixes", ErrPolicySchema)
+			}
+			ignored, err := parseIgnoreSteps("defaults", igSlice)
+			if err != nil {
+				return nil, err
+			}
+			pol.Defaults.IgnoreSteps = ignored
+		}
+	}
 
 	if jobsRaw, ok := obj["jobs"].(map[string]any); ok {
 		for selector, rawJP := range jobsRaw {
@@ -395,6 +431,7 @@ func parsePolicyBytes(raw []byte) (*parsedPolicy, error) {
 					return nil, err
 				}
 				jp.IgnoreSteps = ignored
+				jp.HasIgnoreSteps = true
 			}
 			if epRaw, exists := jpMap["egress_policy"]; exists && epRaw != nil {
 				if jp.Tier != SecretTier1B {
@@ -658,21 +695,39 @@ func normalizeIgnoreStepPrefix(raw string) (string, error) {
 }
 
 func (p *parsedPolicy) lookupJob(wfPath, jobID string, calleeChain []calleeRef) (jobPolicy, bool) {
-	if p == nil || len(p.Jobs) == 0 {
+	if p == nil {
 		return jobPolicy{}, false
 	}
-	if jp, ok := p.Jobs[wfPath+"::"+jobID]; ok {
-		return jp, true
-	}
-	for _, callee := range calleeChain {
-		if jp, ok := p.Jobs[callee.WorkflowPath+"::"+callee.JobID]; ok {
-			return jp, true
+	var jp jobPolicy
+	var found bool
+	if len(p.Jobs) > 0 {
+		if entry, ok := p.Jobs[wfPath+"::"+jobID]; ok {
+			jp, found = entry, true
+		} else {
+			for _, callee := range calleeChain {
+				if entry, ok := p.Jobs[callee.WorkflowPath+"::"+callee.JobID]; ok {
+					jp, found = entry, true
+					break
+				}
+			}
+			if !found {
+				if entry, ok := p.Jobs[jobID]; ok {
+					jp, found = entry, true
+				}
+			}
 		}
 	}
-	if jp, ok := p.Jobs[jobID]; ok {
-		return jp, true
+
+	// Apply repository-level defaults as fallback for unset fields only.
+	// Defaults never count as explicitly listing a job in mode: explicit.
+	if jp.ContainerOverride == nil && p.Defaults.ContainerOverride != nil {
+		jp.ContainerOverride = p.Defaults.ContainerOverride
+		jp.ContainerOverrideFromDefault = true
 	}
-	return jobPolicy{}, false
+	if !jp.HasIgnoreSteps && len(p.Defaults.IgnoreSteps) > 0 {
+		jp.IgnoreSteps = p.Defaults.IgnoreSteps
+	}
+	return jp, found
 }
 
 // scalarToString converts a JSON-compatible scalar value to its canonical string

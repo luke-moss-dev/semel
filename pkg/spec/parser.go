@@ -604,11 +604,14 @@ func evaluateJobInstance(
 		validateRunsOn(runsOnRaw, unit.IsInlined, unit.Inputs, evalHasMatrix, evalLeg, effectiveTier, declaredSecrets, unit.SecretRemap, reasons)
 	}
 
-	// 1. Container configuration and digest pinning (honoring base-branch container_override).
+	// 1. Container configuration and digest pinning (honoring base-branch
+	// container_override; repository-level defaults.container_override applies
+	// only when the job does not declare its own workflow container:).
 	var imageDigest string
 	var containerOptions string
 	var containerEnv map[string]string
-	if jobPol.ContainerOverride != nil {
+	useOverride := jobPol.ContainerOverride != nil && (!jobPol.ContainerOverrideFromDefault || jobMap["container"] == nil)
+	if useOverride {
 		if jobMap["container"] != nil {
 			inspectWorkflowContainerSafety(
 				jobMap["container"],
@@ -1135,11 +1138,14 @@ func evaluateSteps(
 			}
 		}
 
-		// 2. Step-level if: condition (inlined callees fold static inputs.*
-		// expressions and omit statically false steps; non-inlined jobs enforce
-		// strict literal true only).
+		// 2. Step-level if: condition (passing-run status checks `success()` and
+		// `!cancelled()` are always true for any zero-exit run; inlined callees
+		// fold static inputs.* expressions and omit statically false steps;
+		// non-inlined jobs enforce strict literal true otherwise).
 		if ifRaw, exists := stepMap["if"]; exists && ifRaw != nil {
-			if isInlined {
+			if isSafePassingStepCondition(ifRaw) {
+				// Always true on non-cancelled passing runs.
+			} else if isInlined {
 				cond, err := evaluateStaticIf(ifRaw, inputs)
 				if err != nil {
 					if s, ok := ifRaw.(string); ok && secretMentionPattern.MatchString(s) {
@@ -1301,7 +1307,7 @@ func validateCheckoutWith(withRaw any, isInlined bool, inputs map[string]any, re
 			reasons.add(ReasonNonDefaultCheckout)
 			continue
 		}
-		switch k {
+		switch strings.ToLower(k) {
 		case "persist-credentials", "show-progress", "set-safe-directory":
 			if !isBoolOrBoolString(val) {
 				reasons.add(ReasonNonDefaultCheckout)
@@ -1313,6 +1319,13 @@ func validateCheckoutWith(withRaw any, isInlined bool, inputs map[string]any, re
 		case "clean":
 			if !isTrueValue(val) {
 				reasons.add(ReasonNonDefaultCheckout)
+			}
+		case "ref":
+			// An empty ref ("") or nil is equivalent to omitting ref: in actions/checkout.
+			if val != nil {
+				if s, ok := val.(string); !ok || s != "" {
+					reasons.add(ReasonNonDefaultCheckout)
+				}
 			}
 		default:
 			reasons.add(ReasonNonDefaultCheckout)

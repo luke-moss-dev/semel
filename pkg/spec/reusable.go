@@ -1400,6 +1400,24 @@ func unwrapIfExpression(v string) (string, error) {
 	return s, nil
 }
 
+// isSafePassingStepCondition reports whether a step-level `if:` value is one
+// of the standalone passing-run status checks (`success()` or `!cancelled()`,
+// optionally wrapped in `${{ ... }}`) that are always true on any non-cancelled
+// zero-exit run.
+func isSafePassingStepCondition(raw any) bool {
+	s, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	unwrapped, err := unwrapIfExpression(s)
+	if err != nil {
+		return false
+	}
+	// Collapse spaces/tabs for exact standalone check without permitting operators.
+	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(unwrapped, " ", ""), "\t", ""))
+	return compact == "success()" || compact == "!cancelled()"
+}
+
 // evaluateStaticIf evaluates a GitHub Actions step `if:` value strictly within
 // the static literal + inputs.<name> expression grammar. Returns an error on
 // any runtime context, function call, unknown input, or syntax error.

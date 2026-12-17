@@ -30,6 +30,9 @@
     "zero_server_allow_trust_file_only_revocation": {
       "type": "boolean"
     },
+    "defaults": {
+      "$ref": "#/$defs/PolicyDefaultsV1"
+    },
     "jobs": {
       "type": "object",
       "additionalProperties": {
@@ -38,6 +41,23 @@
     }
   },
   "$defs": {
+    "PolicyDefaultsV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "container_override": {
+          "$ref": "#/$defs/ContainerOverrideV1"
+        },
+        "ignore_steps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+          }
+        }
+      }
+    },
     "JobPolicyV1": {
       "type": "object",
       "additionalProperties": false,

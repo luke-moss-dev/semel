@@ -2123,3 +2123,263 @@ func FuzzMatchesJobCondition(f *testing.F) {
 		})
 	})
 }
+
+func TestParseRepository_PolicyDefaultsCheckoutEmptyRefAndPassingStepIf(t *testing.T) {
+	t.Run("policy_defaults_inheritance_override_explicit_mode_and_validation", func(t *testing.T) {
+		wf := `on: pull_request
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+jobs:
+  from-default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eqtylab-actions/install-nix-action@v31
+      - run: echo from-default
+  keep-own-container:
+    runs-on: ubuntu-latest
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eqtylab-actions/install-nix-action@v31
+      - run: echo own-container
+  opt-out-ignore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eqtylab-actions/install-nix-action@v31
+      - run: echo should-fail-unignored
+  tier1b-with-defaults:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: eqtylab-actions/install-nix-action@v31
+      - run: echo rust-fmt
+`
+		wfNoSecret := strings.Replace(wf, "env:\n  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n", "", 1)
+
+		policy := `schema_version: 1
+mode: auto
+defaults:
+  container_override:
+    image: ` + testNixImage + `
+    options: "--cpus=2"
+  ignore_steps:
+    - eqtylab-actions/install-nix-action
+jobs:
+  .github/workflows/ci.yml::opt-out-ignore:
+    ignore_steps: []
+  .github/workflows/rust.yml::tier1b-with-defaults:
+    tier: Tier-1B
+    egress_policy:
+      allowed_destinations: ["api.github.com:443"]
+      secrets:
+        - env_key: GITHUB_TOKEN
+          provider: oidc-vault
+          target_destination: "api.github.com:443"
+          protocol: http-bearer
+`
+		rep, err := ParseRepository(map[string][]byte{
+			".github/workflows/ci.yml":   []byte(wfNoSecret),
+			".github/workflows/rust.yml": []byte(wf),
+		}, ParseOptions{PolicyBytes: []byte(policy)})
+		if err != nil {
+			t.Fatalf("ParseRepository: %v", err)
+		}
+
+		byKey := map[string]ParsedJob{}
+		for _, j := range rep.Jobs {
+			byKey[j.WorkflowPath+"::"+j.JobID] = j
+		}
+
+		// 1. Uncontainerized job inherits defaults.container_override and defaults.ignore_steps.
+		defJob := byKey[".github/workflows/ci.yml::from-default"]
+		if defJob.SecretTier != SecretTier1A {
+			t.Fatalf("expected from-default Tier-1A, got %s (%v)", defJob.SecretTier, defJob.Reasons)
+		}
+		if defJob.ImageDigest != testNixNormImage {
+			t.Fatalf("from-default ImageDigest = %q, want %q", defJob.ImageDigest, testNixNormImage)
+		}
+		if !strings.Contains(string(defJob.CanonicalJSON), `"ignored_steps":["eqtylab-actions/install-nix-action"]`) {
+			t.Fatalf("expected defaults.ignore_steps hashed into canonical JSON: %s", string(defJob.CanonicalJSON))
+		}
+
+		// 2. Job with its own pinned container keeps its own container (defaults.container_override does not clobber it)
+		//    while still inheriting defaults.ignore_steps.
+		ownJob := byKey[".github/workflows/ci.yml::keep-own-container"]
+		if ownJob.SecretTier != SecretTier1A {
+			t.Fatalf("expected keep-own-container Tier-1A, got %s (%v)", ownJob.SecretTier, ownJob.Reasons)
+		}
+		if ownJob.ImageDigest != testNormImg {
+			t.Fatalf("keep-own-container ImageDigest = %q, want workflow image %q", ownJob.ImageDigest, testNormImg)
+		}
+
+		// 3. Explicit ignore_steps: [] on a job opts out of defaults.ignore_steps.
+		optOutIg := byKey[".github/workflows/ci.yml::opt-out-ignore"]
+		assertHasReason(t, optOutIg, ReasonUnsupportedUsesAction)
+
+		// 4. Tier-1B job inherits defaults.container_override + defaults.ignore_steps alongside workflow GITHUB_TOKEN.
+		rustJob := byKey[".github/workflows/rust.yml::tier1b-with-defaults"]
+		if rustJob.SecretTier != SecretTier1B {
+			t.Fatalf("expected tier1b-with-defaults Tier-1B, got %s (%v)", rustJob.SecretTier, rustJob.Reasons)
+		}
+		if rustJob.ImageDigest != testNixNormImage {
+			t.Fatalf("tier1b-with-defaults ImageDigest = %q, want %q", rustJob.ImageDigest, testNixNormImage)
+		}
+
+		// 5. Mutating defaults.container_override alters ci_spec_hash.
+		policyAlt := strings.Replace(policy, testNixImage, testAltImage, 1)
+		repAlt, err := ParseRepository(map[string][]byte{".github/workflows/ci.yml": []byte(wfNoSecret)}, ParseOptions{PolicyBytes: []byte(policyAlt)})
+		if err != nil {
+			t.Fatalf("ParseRepository(alt defaults): %v", err)
+		}
+		for _, j := range repAlt.Jobs {
+			if j.JobID == "from-default" && j.CISpecHash == defJob.CISpecHash {
+				t.Fatalf("mutating defaults.container_override must change ci_spec_hash")
+			}
+		}
+
+		// 6. mode: explicit does NOT treat defaults: as listing unlisted jobs.
+		policyExplicit := "schema_version: 1\nmode: explicit\ndefaults:\n  container_override:\n    image: " + testNixImage + "\n  ignore_steps:\n    - eqtylab-actions/install-nix-action\n"
+		repExp, err := ParseRepository(map[string][]byte{".github/workflows/ci.yml": []byte(wfNoSecret)}, ParseOptions{PolicyBytes: []byte(policyExplicit)})
+		if err != nil {
+			t.Fatalf("ParseRepository(explicit): %v", err)
+		}
+		for _, j := range repExp.Jobs {
+			assertHasReason(t, j, ReasonPolicyExplicitUnlisted)
+		}
+
+		// 7. Invalid defaults fail closed with ErrPolicySchema.
+		for _, badDef := range []string{
+			"schema_version: 1\ndefaults:\n  container_override:\n    image: ubuntu:24.04\n",
+			"schema_version: 1\ndefaults:\n  container_override:\n    image: " + testNixImage + "\n    options: --privileged\n",
+			"schema_version: 1\ndefaults:\n  ignore_steps: [actions/*]\n",
+			"schema_version: 1\ndefaults:\n  ignore_steps: [actions/checkout]\n",
+		} {
+			if _, err := ParseRepository(map[string][]byte{".github/workflows/ci.yml": []byte(wfNoSecret)}, ParseOptions{PolicyBytes: []byte(badDef)}); !errors.Is(err, ErrPolicySchema) {
+				t.Fatalf("expected ErrPolicySchema for invalid defaults %q, got %v", badDef, err)
+			}
+		}
+	})
+
+	t.Run("checkout_empty_ref_allowed_and_non_empty_ref_rejected", func(t *testing.T) {
+		callee := `on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+jobs:
+  check:
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          Fetch-Depth: 1
+      - run: echo ok
+`
+		caller := `on: pull_request
+jobs:
+  empty-default-ref:
+    uses: ./.github/workflows/_checkout.yml
+  non-empty-ref:
+    uses: ./.github/workflows/_checkout.yml
+    with:
+      ref: main
+  standalone-empty-ref:
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ""
+      - run: echo ok
+  standalone-whitespace-ref:
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: " "
+      - run: echo nope
+  standalone-uppercase-ref:
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          Ref: main
+      - run: echo nope
+`
+		rep, err := ParseRepository(map[string][]byte{
+			".github/workflows/_checkout.yml": []byte(callee),
+			".github/workflows/caller.yml":    []byte(caller),
+		}, ParseOptions{})
+		if err != nil {
+			t.Fatalf("ParseRepository: %v", err)
+		}
+		byID := map[string]ParsedJob{}
+		for _, j := range rep.Jobs {
+			byID[j.JobID] = j
+		}
+		if byID["empty-default-ref/check"].SecretTier != SecretTier1A {
+			t.Fatalf("expected empty-default-ref/check Tier-1A, got %+v", byID["empty-default-ref/check"])
+		}
+		if byID["standalone-empty-ref"].SecretTier != SecretTier1A {
+			t.Fatalf("expected standalone-empty-ref Tier-1A, got %+v", byID["standalone-empty-ref"])
+		}
+		assertHasReason(t, byID["non-empty-ref/check"], ReasonNonDefaultCheckout)
+		assertHasReason(t, byID["standalone-whitespace-ref"], ReasonNonDefaultCheckout)
+		assertHasReason(t, byID["standalone-uppercase-ref"], ReasonNonDefaultCheckout)
+	})
+
+	t.Run("safe_passing_step_if_success_and_not_cancelled", func(t *testing.T) {
+		wf := `on: pull_request
+jobs:
+  allow-not-cancelled:
+    container: ` + testPinnedImg + `
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo step1
+      - if: ${{ !cancelled() }}
+        run: echo step2
+      - if: '! cancelled()'
+        run: echo step3
+      - if: ${{ success() }}
+        run: echo step4
+  reject-cancelled:
+    container: ` + testPinnedImg + `
+    steps:
+      - if: ${{ cancelled() }}
+        run: echo nope
+  reject-failure:
+    container: ` + testPinnedImg + `
+    steps:
+      - if: ${{ failure() }}
+        run: echo nope
+  reject-always:
+    container: ` + testPinnedImg + `
+    steps:
+      - if: ${{ always() }}
+        run: echo nope
+  reject-compound-not-cancelled:
+    container: ` + testPinnedImg + `
+    steps:
+      - if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        run: echo nope
+`
+		rep, err := ParseRepository(map[string][]byte{".github/workflows/ci.yml": []byte(wf)}, ParseOptions{})
+		if err != nil {
+			t.Fatalf("ParseRepository: %v", err)
+		}
+		byID := map[string]ParsedJob{}
+		for _, j := range rep.Jobs {
+			byID[j.JobID] = j
+		}
+		if byID["allow-not-cancelled"].SecretTier != SecretTier1A {
+			t.Fatalf("expected allow-not-cancelled Tier-1A, got %+v", byID["allow-not-cancelled"])
+		}
+		assertHasReason(t, byID["reject-cancelled"], ReasonDynamicExpressionUnsupported)
+		assertHasReason(t, byID["reject-failure"], ReasonDynamicExpressionUnsupported)
+		assertHasReason(t, byID["reject-always"], ReasonDynamicExpressionUnsupported)
+		assertHasReason(t, byID["reject-compound-not-cancelled"], ReasonDynamicExpressionUnsupported)
+	})
+}

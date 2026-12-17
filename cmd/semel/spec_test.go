@@ -611,3 +611,240 @@ jobs:
 		}
 	})
 }
+
+func TestSpecHash_GuardianMonorepoEndToEndBaseRef(t *testing.T) {
+	nixDigest := strings.Repeat("b", 64)
+	nixImage := "ghcr.io/acme/dev-nix:24.11@sha256:" + nixDigest
+	nixNorm := "ghcr.io/acme/dev-nix@sha256:" + nixDigest
+
+	areaCI := `on:
+  workflow_call:
+    inputs:
+      area:
+        type: string
+        required: true
+      needs-ssh:
+        type: boolean
+        required: false
+        default: false
+jobs:
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@0.28.0
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+      - name: Cachix
+        uses: cachix/cachix-action@v15
+        continue-on-error: true
+        with:
+          name: guardian
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ inputs.area }}
+      - name: Cargo Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo
+          key: ${{ runner.os }}-${{ inputs.area }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Setup SSH
+        if: ${{ inputs.needs-ssh }}
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_KEY }}
+      - name: Test Area
+        working-directory: areas/${{ inputs.area }}
+        run: nix develop --command cargo test
+`
+	ciControlPlane := `on:
+  pull_request:
+    branches: [main]
+    paths: ['areas/control-plane/**']
+jobs:
+  ci:
+    uses: ./.github/workflows/_area-ci.yml
+    with:
+      area: control-plane
+    secrets: inherit
+`
+	ciLLMGateway := `on:
+  pull_request:
+    branches: [main]
+    paths: ['areas/llm-gateway/**']
+jobs:
+  ci:
+    uses: ./.github/workflows/_area-ci.yml
+    with:
+      area: llm-gateway
+    secrets: inherit
+`
+	ciFormat := `on:
+  pull_request:
+    branches: [main]
+jobs:
+  ci-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix fmt -- --check
+`
+	ciSSHArea := `on:
+  pull_request:
+    branches: [main]
+    paths: ['areas/ssh-area/**']
+jobs:
+  ci:
+    uses: ./.github/workflows/_area-ci.yml
+    with:
+      area: ssh-area
+      needs-ssh: true
+    secrets: inherit
+`
+	mainPolicy := `schema_version: 1
+mode: auto
+jobs:
+  .github/workflows/_area-ci.yml::ci:
+    container_override:
+      image: ` + nixImage + `
+    ignore_steps:
+      - DeterminateSystems/nix-installer-action
+      - cachix/cachix-action
+  .github/workflows/ci-format.yml::ci-format:
+    container_override:
+      image: ` + nixImage + `
+    ignore_steps:
+      - DeterminateSystems/nix-installer-action
+`
+
+	repoDir := t.TempDir()
+	runGitHelper(t, repoDir, "init", "-q", "-b", "main")
+	runGitHelper(t, repoDir, "config", "user.name", "Test")
+	runGitHelper(t, repoDir, "config", "user.email", "test@example.com")
+
+	writeRepoFile(t, repoDir, ".github/workflows/_area-ci.yml", areaCI)
+	writeRepoFile(t, repoDir, ".github/workflows/ci-control-plane.yml", ciControlPlane)
+	writeRepoFile(t, repoDir, ".github/workflows/ci-llm-gateway.yml", ciLLMGateway)
+	writeRepoFile(t, repoDir, ".github/workflows/ci-format.yml", ciFormat)
+	writeRepoFile(t, repoDir, ".github/workflows/ci-ssh-area.yml", ciSSHArea)
+	writeRepoFile(t, repoDir, ".semel/policy.yml", mainPolicy)
+	writeRepoFile(t, repoDir, ".semel/trust-roots.yml", makeValidTrustRootsYAML("acme-corp", true))
+	runGitHelper(t, repoDir, "add", ".")
+	runGitHelper(t, repoDir, "commit", "-q", "-m", "init monorepo workflows on main")
+
+	// Compute expected main hashes directly from untouched main inputs before PR tampering.
+	wantMainRep, err := spec.ParseRepository(map[string][]byte{
+		".github/workflows/_area-ci.yml":         []byte(areaCI),
+		".github/workflows/ci-control-plane.yml": []byte(ciControlPlane),
+		".github/workflows/ci-llm-gateway.yml":   []byte(ciLLMGateway),
+		".github/workflows/ci-format.yml":        []byte(ciFormat),
+		".github/workflows/ci-ssh-area.yml":      []byte(ciSSHArea),
+	}, spec.ParseOptions{PolicyBytes: []byte(mainPolicy)})
+	if err != nil {
+		t.Fatalf("ParseRepository(expected main): %v", err)
+	}
+	wantMainHash := map[string]string{}
+	for _, j := range wantMainRep.Jobs {
+		wantMainHash[j.WorkflowPath+"::"+j.JobID] = j.CISpecHash
+	}
+
+	// Tamper with callee workflow and policy on a PR branch to verify --ref main ignores PR edits.
+	runGitHelper(t, repoDir, "checkout", "-q", "-b", "pr-tamper")
+	writeRepoFile(t, repoDir, ".github/workflows/_area-ci.yml", strings.ReplaceAll(areaCI, "nix develop --command cargo test", "echo bypassed"))
+	writeRepoFile(t, repoDir, ".semel/policy.yml", "schema_version: 1\njobs:\n  .github/workflows/_area-ci.yml::ci:\n    ignore_steps: [actions/*]\n")
+	runGitHelper(t, repoDir, "add", ".")
+	runGitHelper(t, repoDir, "commit", "-q", "-m", "tamper on pr branch")
+
+	runOnce := func() cliui.SpecHashInfo {
+		var stdout, stderr bytes.Buffer
+		code := Execute(context.Background(), []string{
+			"spec", "hash", "--repo", repoDir, "--ref", "main", "--json",
+		}, Deps{
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			ForceTTYStdout: boolRef(false),
+			ForceTTYStderr: boolRef(false),
+		})
+		if code != 0 {
+			t.Fatalf("expected exit 0 for --ref main, got %d (stderr=%s)", code, stderr.String())
+		}
+		var info cliui.SpecHashInfo
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &info); err != nil {
+			t.Fatalf("unmarshal SpecHashInfo: %v\nraw=%s", err, stdout.String())
+		}
+		return info
+	}
+
+	got1 := runOnce()
+	got2 := runOnce()
+
+	if got1.Report.Summary.TotalJobs != 7 || got1.Report.Summary.EligibleTier1A != 3 || got1.Report.Summary.HostedOnly != 4 {
+		t.Fatalf("unexpected monorepo summary: %+v", got1.Report.Summary)
+	}
+
+	byKey := map[string]spec.ParsedJob{}
+	checkNames := map[string]bool{}
+	hashes := map[string]bool{}
+	for i, j := range got1.Report.Jobs {
+		if j.WorkflowPath == ".github/workflows/_area-ci.yml" {
+			t.Fatalf("callee-only workflow must not appear in CLI output: %+v", j)
+		}
+		if j.CISpecHash != got2.Report.Jobs[i].CISpecHash {
+			t.Fatalf("non-deterministic hash on repeat CLI invocation for %s::%s", j.WorkflowPath, j.JobID)
+		}
+		if want := wantMainHash[j.WorkflowPath+"::"+j.JobID]; j.CISpecHash != want {
+			t.Fatalf("--ref main hash mismatch for %s::%s: got %q, want %q", j.WorkflowPath, j.JobID, j.CISpecHash, want)
+		}
+		byKey[j.WorkflowPath+"::"+j.JobID] = j
+		if j.SecretTier == spec.SecretTier1A {
+			if checkNames[j.CheckRunName] {
+				t.Fatalf("duplicate CheckRunName %q", j.CheckRunName)
+			}
+			checkNames[j.CheckRunName] = true
+			if hashes[j.CISpecHash] {
+				t.Fatalf("duplicate CISpecHash %q", j.CISpecHash)
+			}
+			hashes[j.CISpecHash] = true
+			if j.ImageDigest != nixNorm {
+				t.Fatalf("job %s::%s ImageDigest = %q, want %q", j.WorkflowPath, j.JobID, j.ImageDigest, nixNorm)
+			}
+		}
+	}
+
+	if byKey[".github/workflows/ci-control-plane.yml::ci/ci"].CheckRunName != "semel / ci-control-plane / ci/ci" {
+		t.Fatalf("unexpected ci-control-plane CheckRunName: %+v", byKey[".github/workflows/ci-control-plane.yml::ci/ci"])
+	}
+	if byKey[".github/workflows/ci-llm-gateway.yml::ci/ci"].CheckRunName != "semel / ci-llm-gateway / ci/ci" {
+		t.Fatalf("unexpected ci-llm-gateway CheckRunName: %+v", byKey[".github/workflows/ci-llm-gateway.yml::ci/ci"])
+	}
+	if byKey[".github/workflows/ci-format.yml::ci-format"].CheckRunName != "semel / ci-format" {
+		t.Fatalf("unexpected ci-format CheckRunName: %+v", byKey[".github/workflows/ci-format.yml::ci-format"])
+	}
+	if byKey[".github/workflows/ci-ssh-area.yml::ci/ci"].SecretTier != spec.SecretTierHostedOnly {
+		t.Fatalf("expected ci-ssh-area ci/ci Hosted-Only, got %+v", byKey[".github/workflows/ci-ssh-area.yml::ci/ci"])
+	}
+	for _, wf := range []string{"ci-control-plane.yml", "ci-llm-gateway.yml", "ci-ssh-area.yml"} {
+		if byKey[".github/workflows/"+wf+"::ci/trivy"].SecretTier != spec.SecretTierHostedOnly {
+			t.Fatalf("expected %s ci/trivy Hosted-Only", wf)
+		}
+	}
+
+	// Running against the tampered PR working tree (wildcard ignore_steps) must exit 2 with policy schema error.
+	var badOut, badErr bytes.Buffer
+	badCode := Execute(context.Background(), []string{
+		"spec", "hash", "--repo", repoDir, "--json",
+	}, Deps{
+		Stdout:         &badOut,
+		Stderr:         &badErr,
+		ForceTTYStdout: boolRef(false),
+		ForceTTYStderr: boolRef(false),
+	})
+	assertExit2Code(t, badCode, badErr.Bytes(), clierr.CodeSpecPolicySchema)
+}

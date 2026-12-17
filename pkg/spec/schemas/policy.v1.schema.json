@@ -49,6 +49,17 @@
           "type": "string",
           "enum": ["Tier-1A", "Tier-1B"]
         },
+        "container_override": {
+          "$ref": "#/$defs/ContainerOverrideV1"
+        },
+        "ignore_steps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+          }
+        },
         "egress_policy": {
           "$ref": "#/$defs/EgressPolicyV1"
         }
@@ -68,6 +79,27 @@
           }
         }
       ]
+    },
+    "ContainerOverrideV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image"],
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s@]+@sha256:[0-9a-fA-F]{64}$"
+        },
+        "options": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
     },
     "EgressPolicyV1": {
       "type": "object",

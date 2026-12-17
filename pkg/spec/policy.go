@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -252,6 +253,11 @@ func scalarNodeToValue(n *yaml.Node) (any, error) {
 	}
 }
 
+var (
+	ignoreStepOwnerPattern   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	ignoreStepSegmentPattern = regexp.MustCompile(`^[a-z0-9._-]+$`)
+)
+
 type parsedPolicy struct {
 	SchemaVersion                int
 	Mode                         PolicyMode
@@ -262,10 +268,23 @@ type parsedPolicy struct {
 	Jobs                         map[string]jobPolicy
 }
 
+type containerOverride struct {
+	ImageDigest string
+	Options     string
+	Env         map[string]string
+}
+
+type calleeRef struct {
+	WorkflowPath string
+	JobID        string
+}
+
 type jobPolicy struct {
-	OptOut       bool
-	Tier         SecretTier
-	EgressPolicy *EgressPolicy
+	OptOut            bool
+	Tier              SecretTier
+	EgressPolicy      *EgressPolicy
+	ContainerOverride *containerOverride
+	IgnoreSteps       []string
 }
 
 func defaultParsedPolicy() *parsedPolicy {
@@ -354,6 +373,28 @@ func parsePolicyBytes(raw []byte) (*parsedPolicy, error) {
 			}
 			if t, ok := jpMap["tier"].(string); ok && t != "" {
 				jp.Tier = SecretTier(t)
+			}
+			if coRaw, exists := jpMap["container_override"]; exists && coRaw != nil {
+				coMap, ok := coRaw.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: job %q container_override must be a mapping", ErrPolicySchema, selector)
+				}
+				co, err := parseContainerOverride(selector, coMap)
+				if err != nil {
+					return nil, err
+				}
+				jp.ContainerOverride = co
+			}
+			if igRaw, exists := jpMap["ignore_steps"]; exists && igRaw != nil {
+				igSlice, ok := igRaw.([]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: job %q ignore_steps must be an array of action prefixes", ErrPolicySchema, selector)
+				}
+				ignored, err := parseIgnoreSteps(selector, igSlice)
+				if err != nil {
+					return nil, err
+				}
+				jp.IgnoreSteps = ignored
 			}
 			if epRaw, exists := jpMap["egress_policy"]; exists && epRaw != nil {
 				if jp.Tier != SecretTier1B {
@@ -506,12 +547,127 @@ func (p *parsedPolicy) checkAmbiguousSelectors(wfCountByJobID map[string]int) er
 	return nil
 }
 
-func (p *parsedPolicy) lookupJob(wfPath, jobID string) (jobPolicy, bool) {
+func parseContainerOverride(selector string, m map[string]any) (*containerOverride, error) {
+	rawImage, ok := m["image"].(string)
+	if !ok || strings.TrimSpace(rawImage) == "" {
+		return nil, fmt.Errorf("%w: job %q container_override.image must be a non-empty string", ErrPolicySchema, selector)
+	}
+	if strings.Contains(rawImage, "${{") {
+		return nil, fmt.Errorf("%w: job %q container_override.image must not contain expressions", ErrPolicySchema, selector)
+	}
+	normImg, err := NormalizeImageDigest(rawImage)
+	if err != nil {
+		return nil, fmt.Errorf("%w: job %q container_override.image: %v", ErrPolicySchema, selector, err)
+	}
+
+	var normOpts string
+	if optsRaw, exists := m["options"]; exists && optsRaw != nil {
+		rawOpts, ok := optsRaw.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: job %q container_override.options must be a string", ErrPolicySchema, selector)
+		}
+		if strings.Contains(rawOpts, "${{") {
+			return nil, fmt.Errorf("%w: job %q container_override.options must not contain expressions", ErrPolicySchema, selector)
+		}
+		if strings.TrimSpace(rawOpts) != "" {
+			optReasons := newReasonSet()
+			inspectContainerOptions(rawOpts, optReasons)
+			if optReasons.len() > 0 {
+				return nil, fmt.Errorf("%w: job %q container_override.options contains forbidden container flags (%s)", ErrPolicySchema, selector, strings.Join(optReasons.list(), ", "))
+			}
+			normOpts = strings.Join(strings.Fields(rawOpts), " ")
+		}
+	}
+
+	envMap := map[string]string{}
+	if envRaw, exists := m["env"]; exists && envRaw != nil {
+		rawEnv, ok := envRaw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: job %q container_override.env must be a string mapping", ErrPolicySchema, selector)
+		}
+		for k, v := range rawEnv {
+			if strings.Contains(k, "${{") {
+				return nil, fmt.Errorf("%w: job %q container_override.env key %q must not contain expressions", ErrPolicySchema, selector, k)
+			}
+			vs, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: job %q container_override.env[%q] must be a string", ErrPolicySchema, selector, k)
+			}
+			if strings.Contains(vs, "${{") {
+				return nil, fmt.Errorf("%w: job %q container_override.env[%q] must not contain expressions", ErrPolicySchema, selector, k)
+			}
+			envMap[k] = vs
+		}
+	}
+
+	return &containerOverride{
+		ImageDigest: normImg,
+		Options:     normOpts,
+		Env:         envMap,
+	}, nil
+}
+
+func parseIgnoreSteps(selector string, items []any) ([]string, error) {
+	out := make([]string, 0, len(items))
+	for i, item := range items {
+		raw, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: job %q ignore_steps[%d] must be a string", ErrPolicySchema, selector, i)
+		}
+		norm, err := normalizeIgnoreStepPrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: job %q ignore_steps[%d] (%q): %v", ErrPolicySchema, selector, i, raw, err)
+		}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+func normalizeIgnoreStepPrefix(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, " \t\r\n") {
+		return "", errors.New("action prefix must not be empty or contain whitespace")
+	}
+	if strings.Contains(raw, "${{") {
+		return "", errors.New("action prefix must not contain expressions")
+	}
+	if strings.ContainsAny(raw, "*?[]@:\\") {
+		return "", errors.New("action prefix must use <owner>/<repo>[/<subpath>] without wildcards, refs, or colons")
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.Contains(raw, "//") {
+		return "", errors.New("action prefix must not contain empty path segments")
+	}
+
+	lower := strings.ToLower(raw)
+	segs := strings.Split(lower, "/")
+	if len(segs) < 2 {
+		return "", errors.New("action prefix must include at least <owner>/<repo>")
+	}
+	if !ignoreStepOwnerPattern.MatchString(segs[0]) {
+		return "", fmt.Errorf("invalid action owner segment %q", segs[0])
+	}
+	for _, seg := range segs[1:] {
+		if seg == "." || seg == ".." || !ignoreStepSegmentPattern.MatchString(seg) {
+			return "", fmt.Errorf("invalid action path segment %q", seg)
+		}
+	}
+	if segs[0] == "actions" && segs[1] == "checkout" {
+		return "", errors.New("actions/checkout cannot be ignored via ignore_steps")
+	}
+	return lower, nil
+}
+
+func (p *parsedPolicy) lookupJob(wfPath, jobID string, calleeChain []calleeRef) (jobPolicy, bool) {
 	if p == nil || len(p.Jobs) == 0 {
 		return jobPolicy{}, false
 	}
 	if jp, ok := p.Jobs[wfPath+"::"+jobID]; ok {
 		return jp, true
+	}
+	for _, callee := range calleeChain {
+		if jp, ok := p.Jobs[callee.WorkflowPath+"::"+callee.JobID]; ok {
+			return jp, true
+		}
 	}
 	if jp, ok := p.Jobs[jobID]; ok {
 		return jp, true

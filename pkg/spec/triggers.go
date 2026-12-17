@@ -10,60 +10,174 @@ const maxGlobRuneLen = 4096
 
 var defaultPRTypes = []string{"opened", "synchronize", "reopened"}
 
-// parseWorkflowTriggers extracts pull_request and workflow_dispatch trigger
-// configurations from a workflow root mapping's "on" field.
-func parseWorkflowTriggers(root map[string]any) (WorkflowTriggers, error) {
-	var triggers WorkflowTriggers
+type workflowCallInput struct {
+	Name       string
+	Type       string
+	HasDefault bool
+	Default    any
+	Required   bool
+}
+
+type workflowCallTrigger struct {
+	Enabled bool
+	Inputs  map[string]workflowCallInput
+}
+
+type parsedTriggersMeta struct {
+	Triggers         WorkflowTriggers
+	WorkflowCall     *workflowCallTrigger
+	HasOtherTriggers bool
+}
+
+// parseWorkflowTriggersMeta extracts exported WorkflowTriggers along with
+// internal workflow_call metadata and whether non-workflow_call triggers exist.
+func parseWorkflowTriggersMeta(root map[string]any) (parsedTriggersMeta, error) {
+	var meta parsedTriggersMeta
 	onVal, exists := root["on"]
 	if !exists || onVal == nil {
-		return triggers, nil
+		return meta, nil
 	}
 
 	switch v := onVal.(type) {
 	case string:
-		enableSimpleTrigger(&triggers, v)
+		enableSimpleTrigger(&meta, v)
 	case []any:
 		for i, item := range v {
 			s, ok := item.(string)
 			if !ok {
-				return WorkflowTriggers{}, fmt.Errorf("on[%d] must be a string trigger name", i)
+				return parsedTriggersMeta{}, fmt.Errorf("on[%d] must be a string trigger name", i)
 			}
-			enableSimpleTrigger(&triggers, s)
+			enableSimpleTrigger(&meta, s)
 		}
 	case map[string]any:
+		for key := range v {
+			if key != "workflow_call" {
+				meta.HasOtherTriggers = true
+			}
+		}
 		if prRaw, ok := v["pull_request"]; ok {
 			pr, err := parsePRTrigger(prRaw)
 			if err != nil {
-				return WorkflowTriggers{}, err
+				return parsedTriggersMeta{}, err
 			}
-			triggers.PullRequest = pr
+			meta.Triggers.PullRequest = pr
 		}
 		if wdRaw, ok := v["workflow_dispatch"]; ok {
 			wd, err := parseDispatchTrigger(wdRaw)
 			if err != nil {
-				return WorkflowTriggers{}, err
+				return parsedTriggersMeta{}, err
 			}
-			triggers.WorkflowDispatch = wd
+			meta.Triggers.WorkflowDispatch = wd
+		}
+		if wcRaw, ok := v["workflow_call"]; ok {
+			wc, err := parseWorkflowCallTrigger(wcRaw)
+			if err != nil {
+				return parsedTriggersMeta{}, err
+			}
+			meta.WorkflowCall = wc
 		}
 	default:
-		return WorkflowTriggers{}, fmt.Errorf("on trigger must be a string, sequence of strings, or mapping")
+		return parsedTriggersMeta{}, fmt.Errorf("on trigger must be a string, sequence of strings, or mapping")
 	}
 
-	return triggers, nil
+	return meta, nil
 }
 
-func enableSimpleTrigger(t *WorkflowTriggers, name string) {
+func enableSimpleTrigger(meta *parsedTriggersMeta, name string) {
 	switch name {
 	case "pull_request":
-		t.PullRequest = &PullRequestTrigger{
+		meta.HasOtherTriggers = true
+		meta.Triggers.PullRequest = &PullRequestTrigger{
 			Enabled: true,
 			Types:   slices.Clone(defaultPRTypes),
 		}
 	case "workflow_dispatch":
-		t.WorkflowDispatch = &DispatchTrigger{
+		meta.HasOtherTriggers = true
+		meta.Triggers.WorkflowDispatch = &DispatchTrigger{
 			Enabled: true,
 		}
+	case "workflow_call":
+		meta.WorkflowCall = &workflowCallTrigger{
+			Enabled: true,
+			Inputs:  map[string]workflowCallInput{},
+		}
+	default:
+		meta.HasOtherTriggers = true
 	}
+}
+
+func parseWorkflowCallTrigger(raw any) (*workflowCallTrigger, error) {
+	wc := &workflowCallTrigger{
+		Enabled: true,
+		Inputs:  map[string]workflowCallInput{},
+	}
+	if raw == nil {
+		return wc, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("on.workflow_call must be null or a mapping")
+	}
+	inputsRaw, exists := m["inputs"]
+	if !exists || inputsRaw == nil {
+		return wc, nil
+	}
+	inputsMap, ok := inputsRaw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("on.workflow_call.inputs must be a mapping")
+	}
+	seenLower := make(map[string]string, len(inputsMap))
+	inputNames := make([]string, 0, len(inputsMap))
+	for name := range inputsMap {
+		inputNames = append(inputNames, name)
+	}
+	slices.Sort(inputNames)
+	for _, name := range inputNames {
+		lower := strings.ToLower(name)
+		if prev, dup := seenLower[lower]; dup {
+			return nil, fmt.Errorf("on.workflow_call.inputs has case-colliding input names %q and %q", prev, name)
+		}
+		seenLower[lower] = name
+		specRaw := inputsMap[name]
+		inp := workflowCallInput{Name: name}
+		if specRaw != nil {
+			specMap, ok := specRaw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("on.workflow_call.inputs.%s must be a mapping", name)
+			}
+			if tRaw, ok := specMap["type"]; ok && tRaw != nil {
+				tStr, ok := tRaw.(string)
+				if !ok {
+					return nil, fmt.Errorf("on.workflow_call.inputs.%s.type must be a string", name)
+				}
+				normType := strings.ToLower(strings.TrimSpace(tStr))
+				switch normType {
+				case "", "string", "boolean", "number":
+					inp.Type = normType
+				default:
+					return nil, fmt.Errorf("on.workflow_call.inputs.%s.type %q must be string, boolean, or number", name, tStr)
+				}
+			}
+			if reqRaw, ok := specMap["required"]; ok && reqRaw != nil {
+				reqBool, ok := reqRaw.(bool)
+				if !ok {
+					return nil, fmt.Errorf("on.workflow_call.inputs.%s.required must be a boolean", name)
+				}
+				inp.Required = reqBool
+			}
+			if defRaw, hasDef := specMap["default"]; hasDef {
+				if defRaw != nil {
+					if _, scalarOK := scalarToString(defRaw); !scalarOK {
+						return nil, fmt.Errorf("on.workflow_call.inputs.%s.default must be a scalar value", name)
+					}
+					inp.HasDefault = true
+					inp.Default = defRaw
+				}
+			}
+		}
+		wc.Inputs[name] = inp
+	}
+	return wc, nil
 }
 
 func parsePRTrigger(raw any) (*PullRequestTrigger, error) {

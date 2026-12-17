@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/luke-moss-dev/semel/internal/clierr"
+	"github.com/luke-moss-dev/semel/pkg/spec"
 	"github.com/spf13/cobra"
 )
 
@@ -417,5 +418,102 @@ func TestRenderNotaryUnlockLockAndIdentityExport(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Simulated") {
 		t.Fatalf("expected Simulated warning in text status output, got:\n%s", out.String())
+	}
+}
+
+func TestRenderSpecHash(t *testing.T) {
+	info := SpecHashInfo{
+		RepoRoot: "/repo/\x1b[31mevil\r\npath",
+		Ref:      "main",
+		Source:   "git_ref",
+		Report: &spec.ParseReport{
+			SchemaVersion:    spec.SchemaVersionV1,
+			PolicyMode:       spec.PolicyModeAuto,
+			FallbackMode:     spec.FallbackModeDispatch,
+			Registry:         "ghcr.io",
+			DispatchWorkflow: ".github/workflows/fallback.yml",
+			Jobs: []spec.ParsedJob{
+				{
+					WorkflowPath: ".github/workflows/ci.yml",
+					JobID:        "unit\x1b[2Jtest",
+					MatrixLabel:  "go=1.26",
+					CheckRunName: "semel / unit-test (go=1.26)",
+					SecretTier:   spec.SecretTier1A,
+					CISpecHash:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					ImageDigest:  "golang@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					Triggers: spec.WorkflowTriggers{
+						PullRequest:      &spec.PullRequestTrigger{Enabled: true},
+						WorkflowDispatch: &spec.DispatchTrigger{Enabled: true, HasSemelInputs: true},
+					},
+				},
+				{
+					WorkflowPath: ".github/workflows/ci.yml",
+					JobID:        "hosted",
+					SecretTier:   spec.SecretTierHostedOnly,
+					Reasons:      []string{spec.ReasonContainerMissing},
+				},
+			},
+			Summary: spec.CoverageSummary{
+				TotalJobs:      2,
+				EligibleTier1A: 1,
+				HostedOnly:     1,
+				ReasonCounts:   map[string]int{spec.ReasonContainerMissing: 1},
+			},
+		},
+		TrustRoots: spec.TrustRootsReadiness{
+			Status:         spec.TrustRootsStatusInvalid,
+			Path:           spec.TrustRootsFilePath,
+			Organization:   "acme\x1b[32m-org",
+			TotalDevices:   1,
+			ActiveDevices:  0,
+			RevokedDevices: 1,
+			Error:          "bad\x1b[31m\nentry",
+		},
+	}
+
+	// 1. JSON mode: valid single-line JSON, zero ANSI escapes.
+	var jsonBuf bytes.Buffer
+	uiJSON := New(Options{Stdout: &jsonBuf, JSONMode: true, ForceTTYStdout: boolPtr(true)})
+	if err := uiJSON.RenderSpecHash(info); err != nil {
+		t.Fatalf("RenderSpecHash JSON: %v", err)
+	}
+	if strings.Count(strings.TrimRight(jsonBuf.String(), "\n"), "\n") != 0 {
+		t.Fatalf("expected single-line JSON, got:\n%s", jsonBuf.String())
+	}
+	var decoded SpecHashInfo
+	if err := json.Unmarshal(bytes.TrimSpace(jsonBuf.Bytes()), &decoded); err != nil {
+		t.Fatalf("unmarshal SpecHashInfo: %v", err)
+	}
+	if decoded.Report.Summary.TotalJobs != 2 || decoded.TrustRoots.Status != spec.TrustRootsStatusInvalid {
+		t.Fatalf("unexpected decoded JSON: %+v", decoded)
+	}
+
+	// 2. Plain / no-color mode: strips untrusted ANSI/control chars completely.
+	var plainBuf bytes.Buffer
+	uiPlain := New(Options{Stdout: &plainBuf, NoColor: true, ForceTTYStdout: boolPtr(true)})
+	if err := uiPlain.RenderSpecHash(info); err != nil {
+		t.Fatalf("RenderSpecHash plain: %v", err)
+	}
+	plain := plainBuf.String()
+	if strings.Contains(plain, "\x1b") {
+		t.Fatalf("expected all untrusted ESC bytes stripped in plain output, got %q", plain)
+	}
+	if !strings.Contains(plain, "workflow_dispatch(semel)") || !strings.Contains(plain, "CONTAINER_MISSING") {
+		t.Fatalf("missing expected trigger/reason lines:\n%s", plain)
+	}
+
+	// 3. Colored TTY mode: emits our own ANSI styling while stripping untrusted control chars.
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	var ttyBuf bytes.Buffer
+	uiTTY := New(Options{Stdout: &ttyBuf, ForceTTYStdout: boolPtr(true)})
+	if err := uiTTY.RenderSpecHash(info); err != nil {
+		t.Fatalf("RenderSpecHash TTY: %v", err)
+	}
+	if !strings.Contains(ttyBuf.String(), "\x1b[") {
+		t.Fatalf("expected ANSI styling on interactive TTY")
+	}
+	if strings.Contains(ttyBuf.String(), "\x1b[2J") {
+		t.Fatalf("untrusted clear-screen sequence leaked into TTY output")
 	}
 }

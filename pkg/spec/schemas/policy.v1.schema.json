@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://semel.dev/schemas/policy/v1.schema.json",
+  "title": "Semel Base-Branch Repository Policy (.semel/policy.yml)",
+  "description": "Strict schema for optional base-branch Semel workflow classification, fallback mode, OCI registry, and Tier-1B egress policy configuration.",
+  "type": "object",
+  "required": ["schema_version"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["auto", "explicit"]
+    },
+    "fallback_mode": {
+      "type": "string",
+      "enum": ["native", "dispatch"]
+    },
+    "dispatch_workflow": {
+      "type": "string",
+      "minLength": 1
+    },
+    "registry": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?$"
+    },
+    "zero_server_allow_trust_file_only_revocation": {
+      "type": "boolean"
+    },
+    "jobs": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/JobPolicyV1"
+      }
+    }
+  },
+  "$defs": {
+    "JobPolicyV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opt_out": {
+          "type": "boolean"
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["Tier-1A", "Tier-1B"]
+        },
+        "egress_policy": {
+          "$ref": "#/$defs/EgressPolicyV1"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "tier": {
+                "const": "Tier-1B"
+              }
+            },
+            "required": ["tier"]
+          },
+          "then": {
+            "required": ["egress_policy"]
+          }
+        }
+      ]
+    },
+    "EgressPolicyV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_destinations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecretBindingV1"
+          }
+        },
+        "testcontainers": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SecretBindingV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["env_key", "provider", "target_destination", "protocol"],
+      "properties": {
+        "env_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["oidc-aws", "oidc-gcp", "oidc-vault", "bws"]
+        },
+        "target_destination": {
+          "type": "string",
+          "minLength": 1
+        },
+        "protocol": {
+          "type": "string",
+          "enum": ["http-bearer", "http-header", "aws-sigv4", "postgres", "redis"]
+        }
+      }
+    }
+  }
+}

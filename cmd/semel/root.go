@@ -168,6 +168,7 @@ func newRootCommand(app *appContext) *cobra.Command {
 
 	root.AddCommand(
 		newRunCommand(app),
+		newSpecCommand(app),
 		newUnlockCommand(app),
 		newLockCommand(app),
 		newStatusCommand(app),
